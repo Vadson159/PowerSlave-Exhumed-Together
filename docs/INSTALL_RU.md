@@ -49,3 +49,14 @@ UPnP ещё не проверена.
 версию из `VERSION.txt`, уровень, число игроков и шаги воспроизведения.
 Приложите журналы из `profile/host/logs` и `profile/client/logs`, проверив их
 на личные данные перед публикацией.
+
+---
+
+<p align="center">
+  Если мод <strong>PowerSlave Exhumed Together</strong> оказался полезен, вы можете поддержать разработку:<br /><br />
+  <a href="https://ko-fi.com/vadson"><img src="https://storage.ko-fi.com/cdn/brandasset/v2/support_me_on_kofi_blue.png" alt="Support me on Ko-fi" height="54" /></a>
+  &nbsp;&nbsp;
+  <a href="https://buymeacoffee.com/vadson"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="54" /></a>
+  <br /><br />
+  <sub>Мод бесплатен; пожертвования не открывают дополнительных файлов, обновлений или услуг поддержки.</sub>
+</p>

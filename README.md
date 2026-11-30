@@ -138,7 +138,13 @@ game. Game names and artwork belong to their respective owners. Third-party
 components retain their own licenses; publishing this repository does not
 assign a new license to those resources.
 
-## Support
+---
 
-Optional support: **[Buy Me a Coffee](https://buymeacoffee.com/vadson)**.
-The mod is free; donations do not unlock files, updates or support services.
+<p align="center">
+  If you enjoy playing <strong>PowerSlave Exhumed Together</strong>, consider supporting the project:<br /><br />
+  <a href="https://ko-fi.com/vadson"><img src="https://storage.ko-fi.com/cdn/brandasset/v2/support_me_on_kofi_blue.png" alt="Support me on Ko-fi" height="54" /></a>
+  &nbsp;&nbsp;
+  <a href="https://buymeacoffee.com/vadson"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="54" /></a>
+  <br /><br />
+  <sub>The mod is free; donations do not unlock files, updates or support services.</sub>
+</p>
