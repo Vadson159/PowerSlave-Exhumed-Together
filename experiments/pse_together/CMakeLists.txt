@@ -87,6 +87,7 @@ pse_suite(respawn_contract tests/session/respawn_p16.cpp LIBS pse_net pse_header
 pse_suite(respawn_enet tests/session/respawn_enet_p16.cpp LIBS pse_net pse_headers)
 pse_suite(multi_peer_live tests/session/multi_peer_live.cpp LIBS pse_session pse_net pse_headers)
 pse_suite(client_slots_contract tests/native/client_slots.cpp LIBS pse_headers)
+pse_suite(world_wire_contract tests/native/world_wire_contract.cpp LIBS pse_headers)
 pse_suite(weapon_pickup_contract tests/native/weapon_pickup_p16.cpp LIBS pse_headers)
 target_sources(weapon_pickup_contract PRIVATE src/native/weapon_pickup_p16.cpp)
 target_compile_definitions(weapon_pickup_contract PRIVATE PSE_P16_OFFLINE)

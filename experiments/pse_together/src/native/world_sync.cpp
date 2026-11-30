@@ -130,10 +130,22 @@ struct State {
     std::unordered_map<int, DoorTrack> doors;          // сектор -> дверь, которая сейчас движется здесь
     struct Reopen { std::uint8_t type{}; std::uint64_t deadline{}; };
     std::unordered_map<int, Reopen> reopen;            // клиент: сектор -> открыть снова, как только закроется
-    // Рычаги (EvSwitch) и платформы (снимок мира, тип 4).
-    void* useSwitch{}; void* remoteTrigger{}; bool switchReplay{};
-    std::array<std::pair<int, int>, 32> switchQueue{}; std::size_t switchHead{}, switchCount{};
-    std::vector<int> floatSectors, padSectors; bool platformsScanned{};
+    // Рычаги (EvSwitch / EvSwitchReset / ReqSwitch), лазерные ловушки (EvLaser) и платформы (снимок мира, тип 4).
+    void* useSwitch{}; void* remoteTrigger{}; void* resetSwitch{}; void* laserTick{};
+    void* laserTrigger{}; void* laserDeactivate{};
+    bool switchReplay{}, resetReplay{}, localSwitchTrigger{};
+    std::array<SwitchOp, 64> switchOpQueue{}; std::size_t switchOpHead{}, switchOpCount{};
+    unsigned resetSuppressedLogged{};
+    struct LaserTrack { int id{}; int tag{}; bool active{}; };
+    std::vector<LaserTrack> lasers;
+    std::array<Laser, 128> laserQueue{}; std::size_t laserHead{}, laserCount{};
+    std::unordered_map<int, std::uint64_t> laserGrace; // клиент: tag -> тик локального нажатия или reliable EvLaser (защита от запоздавшего UDP-снимка)
+    struct FloorEvent { int sector{}; int type{}; };
+    std::vector<int> floatSectors, padSectors;
+    std::vector<FloorEvent> floorEvents;
+    std::unordered_map<int, float> floorOrigZ;         // клиент: исходная высота пола type 23/25 при загрузке карты (до applySectors)
+    std::unordered_map<int, std::uint64_t> floorGrace; // клиент: sector -> тик локального запуска/переключения пола (защита от UDP-снимка)
+    bool platformsScanned{};
     // Full health / full ammo of the map (host): map actor number, its type and the respawn-clock tick when it comes back (tickRespawns).
     struct Respawn { int id{}; std::int16_t type{}; std::uint64_t due{}; };
     std::vector<Respawn> respawns; std::uint64_t respawnClock{}; unsigned respawnLogged{};
@@ -166,11 +178,12 @@ Byte* sectorAt(std::int64_t i) {
     return all + static_cast<std::size_t>(i) * SectorStride;
 }
 
-constexpr int ClassDoor = 0, ClassLift = 1, ClassLiftImmediate = 2; // индексы ClassName
-// Двери «открыть — подождать — закрыть» (обычная 1, с ключами 3..6) идут обратно вверх, если закрываются на ком-то (CheckActorHeight: твёрдый
-// актор под дверью). У хоста под дверью бывает сам хост и тела клиентов; у клиента другие игроки — прокси, на которых дверь не реагирует: у клиента
-// дверь закрывалась, у хоста оставалась открытой ещё на цикл. Двери 2 (рычаг со сбросом), 7 (навсегда открыть), 8/9 (навсегда закрыть) — не трогаем.
-bool reversibleDoor(int type) { return type == 1 || (type >= 3 && type <= 6); }
+constexpr int ClassDoor = 0, ClassLift = 1, ClassLiftImmediate = 2, ClassFloor = 3; // индексы ClassName
+// Двери «открыть — подождать — закрыть» (обычная 1, рычажная со сбросом 2, с ключами 3..6) идут обратно вверх, если закрываются на ком-то
+// (CheckActorHeight: твёрдый актор под дверью). У хоста под дверью бывает сам хост и тела клиентов; у клиента другие игроки — прокси, на которых
+// дверь не реагирует: у клиента дверь закрывалась, у хоста оставалась открытой ещё на цикл. Двери 7 (навсегда открыть), 8/9 (навсегда закрыть) — не трогаем.
+bool reversibleDoor(int type) { return type == 1 || type == 2 || (type >= 3 && type <= 6); }
+void pollLasers();
 void trackDoor(int cls, int type, int sector) {
     if (cls != ClassDoor || !reversibleDoor(type)) return;
     s.doors[sector] = {static_cast<std::uint8_t>(type), probe(sector).ceilingD, false, 0};
@@ -194,7 +207,7 @@ bool startIdleLift(int sector) {
     return false;
 }
 // Каждый тик активного мира: лифты, которые здесь поехали (уходят как LiftImmediate); двери, пошедшие обратно (хост сообщает клиентам);
-// у клиента — двери, которые хост открыл снова: открыть, как только здесь закроются.
+// у клиента — двери, которые хост открыл снова: открыть, как только здесь закроются; у хоста — лазерные ловушки, сменившие состояние.
 void trackMovers() {
     for (auto& l : s.lifts) {
         if (l.sector < 0) continue;
@@ -231,14 +244,31 @@ void trackMovers() {
         }
         ++it;
     }
+    if (!s.client) pollLasers();
 }
-// ---- Рычаги. UseWallSwitch(face, ev, point) 0x1bd1b0: полигоны грани с текстурой «выключен» (байт ev+7) получают «включён» (ev+6) — при нулевой
-// точке все, иначе только у места нажатия; если что-то сменилось, SendRemoteTrigger(sector, ev) 0x1bdd00 и true. Звук щелчка играет вызывающий.
-constexpr std::uint32_t UseSwitchRva = 0x1bd1b0, RemoteTriggerRva = 0x1bdd00, FacesRva = 0xa45980, FaceCountRva = 0xa45988, EventsRva = 0xa459c8,
-    EventCountRva = 0xa459d0, FaceStride = 0x108;
+// ---- Рычаги и лазерные ловушки.
+// UseWallSwitch(face, ev, point) 0x1bd1b0: полигоны грани с текстурой «выключен» (байт ev+7) получают «включён» (ev+6) — при нулевой
+// точке все, иначе только у места нажатия; если что-то сменилось, SendRemoteTrigger(sector, ev) 0x1bdd00 и true.
+// ResetWallSwitchFromTag(tag) 0x1bd6b0: возвращает текстуру рычагов (200..203) этого тега в «выключен» (таймерные лазеры/двери/площадки) и
+// переключает напольные плиты type 23.
+// kexSlaveLaserBeam (vtable 0x52d9a8): +0x180 mapActorId, +0x1b8 bActive, +0x1bc timer (300.0f при params==-1, шаг -0.5/тик).
+constexpr std::uint32_t UseSwitchRva = 0x1bd1b0, ResetSwitchRva = 0x1bd6b0, RemoteTriggerRva = 0x1bdd00,
+    LaserTickRva = 0x1e7d00, LaserTriggerRva = 0x1e8100, LaserDeactivateRva = 0x1e81b0,
+    LaserDisableRva = 0x1e8e10, LaserEnableRva = 0x1e8ed0, LaserVtable = 0x52d9a8, FloorMoverVtable = 0x52bca8,
+    FacesRva = 0xa45980, FaceCountRva = 0xa45988, PolysRva = 0xa45998, PolyCountRva = 0xa459a0, PolyStride = 0x20,
+    EventsRva = 0xa459c8, EventCountRva = 0xa459d0, FaceStride = 0x108,
+    MapActorsRva = 0xa459e0, MapActorCountRva = 0xa459e8, MapActorStride = 20;
 constexpr std::array<Byte, 16> UseSwitchPrefix{0x4c, 0x8b, 0xdc, 0x49, 0x89, 0x53, 0x10, 0x53, 0x55, 0x56, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56};
+constexpr std::array<Byte, 16> ResetSwitchPrefix{0x48, 0x8b, 0xc4, 0x89, 0x48, 0x08, 0x53, 0x41, 0x54, 0x48, 0x83, 0xec, 0x68, 0x45, 0x33, 0xe4};
 constexpr std::array<Byte, 16> RemoteTriggerPrefix{0x40, 0x53, 0x55, 0x41, 0x54, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x1d};
+constexpr std::array<Byte, 16> LaserTickPrefix{0x40, 0x53, 0x55, 0x57, 0x48, 0x81, 0xec, 0x90, 0x00, 0x00, 0x00, 0x80, 0xb9, 0xb8, 0x01, 0x00};
+constexpr std::array<Byte, 16> LaserTriggerPrefix{0x48, 0x89, 0x5c, 0x24, 0x08, 0x57, 0x48, 0x83, 0xec, 0x20, 0x48, 0x63, 0xb9, 0x80, 0x01, 0x00};
+constexpr std::array<Byte, 16> LaserDeactivatePrefix{0x40, 0x53, 0x48, 0x83, 0xec, 0x20, 0x80, 0xb9, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x48, 0x8b, 0xd9};
+constexpr std::array<Byte, 16> LaserDisablePrefix{0x48, 0x89, 0x5c, 0x24, 0x18, 0x55, 0x48, 0x83, 0xec, 0x20, 0xc6, 0x81, 0xb8, 0x01, 0x00, 0x00};
+constexpr std::array<Byte, 16> LaserEnablePrefix{0x48, 0x89, 0x5c, 0x24, 0x18, 0x55, 0x48, 0x83, 0xec, 0x20, 0xc6, 0x81, 0xb8, 0x01, 0x00, 0x00};
 using UseSwitchFn = std::uint8_t(__fastcall*)(void*, void*, const float*);
+Byte* sectorThinker(int i, std::uint32_t vtable);
+void noteSectorMoved(int sector);
 int faceIndex(const void* face) {
     auto* faces = read<Byte*>(s.base, FacesRva); const auto n = read<std::uint64_t>(s.base, FaceCountRva);
     const auto off = static_cast<const Byte*>(face) - faces;
@@ -249,37 +279,173 @@ int eventIndex(const void* ev) {
     const auto off = static_cast<const Byte*>(ev) - evs;
     return evs && ev && off >= 0 && off % 8 == 0 && static_cast<std::uint64_t>(off / 8) < n && n < 20000 ? static_cast<int>(off / 8) : -1;
 }
+int eventTag(int evIdx) {
+    auto* evs = read<Byte*>(s.base, EventsRva); const auto n = read<std::uint64_t>(s.base, EventCountRva);
+    if (!evs || evIdx < 0 || static_cast<std::uint64_t>(evIdx) >= n || n >= 20000) return -1;
+    return read<std::int16_t>(evs + static_cast<std::size_t>(evIdx) * 8 + 4);
+}
+// Exact read-only mirror of ResetWallSwitchFromTag (0x1401bd6b0) state: wall-switch polygons currently onTex (200..203)
+// plus active type 23 kexSlaveMoverFloor thinkers (+0xdc). Standing in a type 50 walk-over sector calls
+// ResetWallSwitchFromTag(tag+1) at 60..240 Hz even when nothing is ON or no switch/plate has that tag; comparing
+// pre/post state ensures EvSwitchReset is broadcast only when something actually transitioned.
+struct ResetTagState {
+    unsigned onPolys{};
+    std::array<std::pair<int, int>, 16> floors{};
+    std::size_t floorCount{};
+};
+ResetTagState captureResetTagState(int tag) {
+    ResetTagState st;
+    if (tag < 0) return st;
+    auto* evs = read<Byte*>(s.base, EventsRva); const auto nEv = read<std::uint64_t>(s.base, EventCountRva);
+    auto* faces = read<Byte*>(s.base, FacesRva); const auto nFaces = read<std::uint64_t>(s.base, FaceCountRva);
+    auto* polys = read<Byte*>(s.base, PolysRva); const auto nPolys = read<std::uint64_t>(s.base, PolyCountRva);
+    if (!evs || nEv >= 20000) return st;
+    for (std::uint64_t i = 0; i < nEv; ++i) {
+        const Byte* ev = evs + i * 8;
+        if (read<std::int16_t>(ev, 4) != tag) continue;
+        const int type = read<std::int16_t>(ev);
+        const int secIdx = read<std::int16_t>(ev, 2);
+        if (type >= 200 && type <= 203) {
+            const std::uint8_t onTex = read<std::uint8_t>(ev, 6), offTex = read<std::uint8_t>(ev, 7);
+            auto* sec = (faces && polys && nFaces < 200000 && nPolys < 500000 && onTex != offTex) ? sectorAt(secIdx) : nullptr;
+            if (!sec) continue;
+            const unsigned fStart = read<std::uint16_t>(sec), fEnd = static_cast<unsigned>(read<std::uint16_t>(sec, 2)) + 3u;
+            for (unsigned f = fStart; f < fEnd && static_cast<std::uint64_t>(f) < nFaces; ++f) {
+                const Byte* face = faces + static_cast<std::size_t>(f) * FaceStride;
+                if (static_cast<std::uint64_t>(read<std::int16_t>(face, 0x20)) != i) continue;
+                const int pStart = read<std::int16_t>(face), pEnd = read<std::int16_t>(face, 2);
+                if (pStart < 0 || pStart > pEnd) continue;
+                for (int p = pStart; p <= pEnd && static_cast<std::uint64_t>(p) < nPolys; ++p) {
+                    if (read<std::uint16_t>(polys + static_cast<std::size_t>(p) * PolyStride + 0xc) == onTex) ++st.onPolys;
+                }
+            }
+        } else if (type == 23 && secIdx >= 0 && st.floorCount < st.floors.size()) {
+            if (auto* fm = sectorThinker(secIdx, FloorMoverVtable)) {
+                st.floors[st.floorCount++] = {secIdx, read<int>(fm, 0xdc)};
+            }
+        }
+    }
+    return st;
+}
 std::uint8_t __fastcall hookUseSwitch(void* face, void* ev, const float* point) {
+    const bool localPress = thread() && s.installed && !s.switchReplay && (!s.client || s.active);
+    const bool prevLocalTrigger = s.localSwitchTrigger;
+    if (localPress && s.client) s.localSwitchTrigger = true;
     const auto r = reinterpret_cast<UseSwitchFn>(s.useSwitch)(face, ev, point);
-    if (r && thread() && s.installed && !s.client && !s.switchReplay) {
+    s.localSwitchTrigger = prevLocalTrigger;
+    if (r && localPress) {
+        // 52 switch faces across the campaign split one switch quad into 2..5 polygons. A hitPoint press flips only the
+        // hit sub-poly(s), leaving siblings offTex so a follow-up ReqSwitch(zero) would re-fire SendRemoteTrigger. Flip
+        // remaining sibling sub-polygons of this same face cleanly through the engine with SendRemoteTrigger suppressed.
+        if (s.remoteTrigger && point && (point[0] != 0.0f || point[1] != 0.0f || point[2] != 0.0f)) {
+            static const float zero[3]{};
+            const bool wasReplay = s.switchReplay;
+            s.switchReplay = true;
+            reinterpret_cast<UseSwitchFn>(s.useSwitch)(face, ev, zero);
+            s.switchReplay = wasReplay;
+        }
         const int f = faceIndex(face), e = eventIndex(ev);
-        if (f >= 0 && e >= 0 && s.switchCount < s.switchQueue.size()) s.switchQueue[(s.switchHead + s.switchCount++) % s.switchQueue.size()] = {f, e};
-        note("world_switch_local", "\"face\":%d,\"event\":%d", f, e);
+        if (f >= 0 && e >= 0) {
+            if (s.switchOpCount < s.switchOpQueue.size())
+                s.switchOpQueue[(s.switchOpHead + s.switchOpCount++) % s.switchOpQueue.size()] = SwitchOp{false, f, e};
+            const int tag = eventTag(e);
+            if (s.client && tag >= 0) {
+                s.laserGrace[tag] = s.ticks;
+                if (tag > 0) s.laserGrace[tag - 1] = s.ticks;
+                auto* evs = read<Byte*>(s.base, EventsRva);
+                const auto nEv = read<std::uint64_t>(s.base, EventCountRva);
+                for (std::uint64_t i = 0; evs && i < nEv && nEv < 20000; ++i) {
+                    const Byte* other = evs + i * 8;
+                    const int oType = read<std::int16_t>(other);
+                    const int oSec = read<std::int16_t>(other, 2);
+                    const int oTag = read<std::int16_t>(other, 4);
+                    if ((oType == 25 && oTag == tag) || (oType == 23 && oTag + 1 == tag))
+                        s.floorGrace[oSec] = s.ticks;
+                }
+            }
+            note("world_switch_local", "\"face\":%d,\"ev\":%d,\"tag\":%d,\"role\":\"%s\"", f, e, tag, s.client ? "client" : "host");
+        }
     }
     return r;
 }
+void __fastcall hookResetSwitch(int tag) {
+    if (thread() && s.installed && s.client && s.active && !s.resetReplay) {
+        if (tag >= 0) {
+            const auto st = captureResetTagState(tag);
+            if ((st.onPolys > 0 || st.floorCount > 0) && (++s.resetSuppressedLogged <= 30 || s.resetSuppressedLogged % 600 == 0)) {
+                note("world_switch_reset_suppressed", "\"tag\":%d,\"on_polys\":%u,\"floors\":%zu,\"count\":%u", tag, st.onPolys, st.floorCount, s.resetSuppressedLogged);
+            }
+        }
+        return; // Хост авторитетен для ResetWallSwitchFromTag (исключает ранний сброс и двойной toggle плит type 23)
+    }
+    const bool trackHost = thread() && s.installed && !s.client && !s.resetReplay && tag >= 0;
+    const ResetTagState before = trackHost ? captureResetTagState(tag) : ResetTagState{};
+    reinterpret_cast<void(__fastcall*)(int)>(s.resetSwitch)(tag);
+    if (trackHost) {
+        const ResetTagState after = captureResetTagState(tag);
+        const bool polysChanged = after.onPolys < before.onPolys;
+        bool floorsChanged = before.floorCount != after.floorCount;
+        for (std::size_t i = 0; !floorsChanged && i < before.floorCount; ++i)
+            if (before.floors[i] != after.floors[i]) floorsChanged = true;
+        if ((polysChanged || floorsChanged) && s.switchOpCount < s.switchOpQueue.size()) {
+            s.switchOpQueue[(s.switchOpHead + s.switchOpCount++) % s.switchOpQueue.size()] = SwitchOp{true, -1, tag};
+            note("world_switch_reset", "\"tag\":%d,\"polys_reset\":%u,\"floors_changed\":%s", tag,
+                polysChanged ? before.onPolys - after.onPolys : 0u, floorsChanged ? "true" : "false");
+        }
+    }
+}
 void __fastcall hookRemoteTrigger(void* sector, void* ev) {
-    if (s.switchReplay && thread()) return; // повтор чужого рычага: только текстура, его двери/лифты придут своими событиями
+    if (thread() && s.installed) {
+        if (s.switchReplay) return; // повтор чужого рычага: только текстура, его двери/лифты/лазеры придут своими событиями
+        // На клиенте достижение дна напольной плитой type 23 (kexSlaveMoverFloor::Tick 0x1401d1b5e) не должно запускать
+        // SendRemoteTrigger повторно: хост сам запускает целевые двери/полы/лазеры и рассылает EvMover/EvLaser.
+        // Иначе поздний клиент (Platform kind 4) и обычный повтор EvMover заново открывали уже закрытые двери и слали лишний ReqMover.
+        if (s.client && s.active && ev && read<std::int16_t>(ev) == 23) return;
+    }
     reinterpret_cast<void(__fastcall*)(void*, void*)>(s.remoteTrigger)(sector, ev);
 }
+void __fastcall hookLaserTick(void* beam) {
+    if (thread() && s.installed && s.client && s.active && beam && read<Byte>(beam, 0x1b8) == 0) {
+        const int id = read<int>(beam, 0x180);
+        auto* actors = read<Byte*>(s.base, MapActorsRva);
+        const auto count = read<std::uint64_t>(s.base, MapActorCountRva);
+        if (id >= 0 && actors && static_cast<std::uint64_t>(id) < count && count < 100000 &&
+            read<std::int16_t>(actors + static_cast<std::size_t>(id) * MapActorStride + 12) == -1) {
+            auto* timer = reinterpret_cast<float*>(static_cast<Byte*>(beam) + 0x1bc);
+            // Не даём клиентскому таймеру дойти до <=0 (и не попадаем в (int)timer % 16 == 0, чтобы не спамить звуком/светом): ждём хоста.
+            if (std::isfinite(*timer) && *timer <= 1.5f) *timer = 2.0f;
+        }
+    }
+    reinterpret_cast<void(__fastcall*)(void*)>(s.laserTick)(beam);
+}
+void __fastcall hookLaserTrigger(void* beam, void* instigator) {
+    // На клиенте состояние лазеров ведёт хост (EvLaser + снимок платформ); локальные триггеры от секторов type 50
+    // или напольных плит type 23 не должны перебивать хоста. Исключение — прямое нажатие рычага игроком клиента.
+    if (thread() && s.installed && s.client && s.active && !s.localSwitchTrigger) return;
+    reinterpret_cast<void(__fastcall*)(void*, void*)>(s.laserTrigger)(beam, instigator);
+}
+void __fastcall hookLaserDeactivate(void* beam) {
+    if (thread() && s.installed && s.client && s.active && !s.localSwitchTrigger) return;
+    reinterpret_cast<void(__fastcall*)(void*)>(s.laserDeactivate)(beam);
+}
 // ---- Платформы. Механизм сектора: sector+0x60 -> узел -> +0x28 объект (SetupFloatingPlatforms 0x1cb8df); объект +0x10 = тот же узел, +0xc0 = сектор.
-constexpr std::uint32_t FloatingVtable = 0x52baf8, DropPadVtable = 0x52bbd0;
+constexpr std::uint32_t FloatingVtable = 0x52baf8, DropPadVtable = 0x52bbd0, ToggleFloorRva = 0x1d1e70;
+constexpr std::array<Byte, 16> ToggleFloorPrefix{0x4c, 0x8b, 0x81, 0xc0, 0x00, 0x00, 0x00, 0x4d, 0x85, 0xc0, 0x74, 0x5d, 0x49, 0x83, 0x78, 0x60};
+bool toggleFloorProfileOk() {
+    static bool checked = false, ok = false;
+    if (!checked) {
+        checked = true;
+        ok = std::equal(ToggleFloorPrefix.begin(), ToggleFloorPrefix.end(), s.base + ToggleFloorRva);
+        if (!ok) note("world_profile_mismatch", "\"site\":\"toggle_floor\"");
+    }
+    return ok;
+}
 Byte* sectorThinker(int i, std::uint32_t vtable) {
     auto* sec = sectorAt(i);
     auto* node = sec ? read<Byte*>(sec, 0x60) : nullptr;
     auto* obj = node ? read<Byte*>(node, 0x28) : nullptr;
     if (!obj || read<Byte*>(obj) != s.base + vtable || read<Byte*>(obj, 0x10) != node || read<Byte>(obj, 0x40) || read<Byte*>(obj, 0xc0) != sec) return nullptr;
     return obj;
-}
-void scanPlatforms() {
-    if (s.platformsScanned) return;
-    s.platformsScanned = true; s.floatSectors.clear(); s.padSectors.clear();
-    const auto n = sectorCount();
-    for (std::uint64_t i = 0; i < n && n <= 8192; ++i) {
-        if (sectorThinker(static_cast<int>(i), FloatingVtable)) s.floatSectors.push_back(static_cast<int>(i));
-        if (sectorThinker(static_cast<int>(i), DropPadVtable)) s.padSectors.push_back(static_cast<int>(i));
-    }
-    note("world_platforms", "\"floating\":%zu,\"drop_pads\":%zu", s.floatSectors.size(), s.padSectors.size());
 }
 // Площадка: запуск и подъём — те же записи, что делает движок (запуск: тик площадки 0x1d271d, когда на ней стоит Puppet; подъём: TriggerEvent
 // 0x1bdc56, тип 48, только из состояния 2). Состояния +0xf0: 0 ждёт, 4 отсчёт, 1 падает, 2 внизу, 3 поднимается.
@@ -297,10 +463,12 @@ void* __fastcall hookSpawn(void* self, const char* name, int type, int sector) {
     void* result = s.spawn(self, name, type, sector);
     if (!thread() || !s.installed) return result;
     const int cls = result && name ? classIndex(name) : -1;
+    if (!s.client && !s.replaying && cls >= 0 && sector >= 0 && sector <= 32767) noteSectorMoved(sector);
     if (s.active && !s.replaying && cls >= 0 && type >= 0 && type <= 255 && sector >= 0 && sector <= 32767) {
         ++s.localMovers;
         watchSector(sector);
         trackDoor(cls, type, sector);
+        if (s.client && cls == ClassFloor) s.floorGrace[sector] = s.ticks;
         if (cls == ClassLift) {
             // «Встань и жди»: лифт трогается, только когда на нём 2 с стоит Puppet. У получателя другой игрок — прокси, не Puppet, и такой лифт там
             // стоял бы вечно. Поэтому он уходит, когда здесь поехал, и как LiftImmediate (тот же тип, едет сразу) — см. trackMovers.
@@ -963,7 +1131,7 @@ template <unsigned K> void __fastcall hookTeamTouch(void* item, void* toucher) {
 // её выключающем, и ловушка каждый тик выключается и включается заново — стреляет КАЖДЫЙ тик: сплошная «змея» шаров и звука (friend's run
 // 2026-11-12). Собственный период ловушки (тик 0x1e7200) — 120 тиков у шаров и валунов, 20 у лазера; выстрел той же ловушки (SpawnFireball
 // 0x1e7860) раньше чем через 100 / 16 тиков после предыдущего пропускается (чуть меньше периода, чтобы не съесть законный выстрел).
-constexpr std::uint32_t SpawnerFireRva = 0x1e7860, SpawnerVtable = 0x52da40, MapActorsRva = 0xa459e0, MapActorCountRva = 0xa459e8, MapActorStride = 20;
+constexpr std::uint32_t SpawnerFireRva = 0x1e7860, SpawnerVtable = 0x52da40;
 constexpr std::array<Byte, 16> SpawnerFirePrefix{0x40, 0x53, 0x56, 0x57, 0x48, 0x83, 0xec, 0x70, 0x0f, 0x29, 0x74, 0x24, 0x60, 0x48, 0x8b, 0xf1};
 constexpr int LaserSpawnerType = 126; // defs/defines.txt: Special_FireballSpawner 25, Special_LaserSpawner 126, Special_BoulderSpawner 128
 void __fastcall hookSpawnerFire(void* spawner, int face, int poly) {
@@ -1045,14 +1213,31 @@ bool install(Byte* base, std::uint32_t simTid, Logger log, bool host) {
             note("world_hook_failed", "\"site\":\"Sound\""); s.playSound = s.playLoop = s.stopLoop = nullptr;
         } else note("sound_hook_ready", "\"sounds\":%zu", PlayerSounds.size());
     }
-    {   // Рычаги: хост замечает нажатие (UseWallSwitch), клиент повторяет только текстуру (SendRemoteTrigger на время повтора подавлен).
+    {   // Рычаги и таймерные лазеры: обе стороны перехватывают UseWallSwitch, ResetWallSwitchFromTag и SendRemoteTrigger
+        // (хост и клиент докрашивают соседние полигоны многополигонального рычага без повторного SendRemoteTrigger);
+        // клиент также придерживает таймер лазера до команды хоста и блокирует не-рычажные локальные триггеры лазеров.
         const bool ok = std::equal(UseSwitchPrefix.begin(), UseSwitchPrefix.end(), base + UseSwitchRva) &&
+                        std::equal(ResetSwitchPrefix.begin(), ResetSwitchPrefix.end(), base + ResetSwitchRva) &&
                         std::equal(RemoteTriggerPrefix.begin(), RemoteTriggerPrefix.end(), base + RemoteTriggerRva);
         if (!ok) note("world_profile_mismatch", "\"site\":\"switch\"");
-        else if (host ? (MH_CreateHook(base + UseSwitchRva, reinterpret_cast<void*>(&hookUseSwitch), &s.useSwitch) != MH_OK || MH_EnableHook(base + UseSwitchRva) != MH_OK)
-                      : (MH_CreateHook(base + RemoteTriggerRva, reinterpret_cast<void*>(&hookRemoteTrigger), &s.remoteTrigger) != MH_OK || MH_EnableHook(base + RemoteTriggerRva) != MH_OK)) {
-            note("world_hook_failed", "\"site\":\"Switch\""); s.useSwitch = s.remoteTrigger = nullptr;
+        else if (MH_CreateHook(base + UseSwitchRva, reinterpret_cast<void*>(&hookUseSwitch), &s.useSwitch) != MH_OK || MH_EnableHook(base + UseSwitchRva) != MH_OK ||
+                 MH_CreateHook(base + ResetSwitchRva, reinterpret_cast<void*>(&hookResetSwitch), &s.resetSwitch) != MH_OK || MH_EnableHook(base + ResetSwitchRva) != MH_OK ||
+                 MH_CreateHook(base + RemoteTriggerRva, reinterpret_cast<void*>(&hookRemoteTrigger), &s.remoteTrigger) != MH_OK || MH_EnableHook(base + RemoteTriggerRva) != MH_OK) {
+            note("world_hook_failed", "\"site\":\"Switch\""); s.useSwitch = s.resetSwitch = s.remoteTrigger = nullptr;
         } else note("switch_hook_ready", "\"role\":\"%s\"", host ? "host" : "client");
+        if (!host) {
+            if (!std::equal(LaserTickPrefix.begin(), LaserTickPrefix.end(), base + LaserTickRva) ||
+                !std::equal(LaserTriggerPrefix.begin(), LaserTriggerPrefix.end(), base + LaserTriggerRva) ||
+                !std::equal(LaserDeactivatePrefix.begin(), LaserDeactivatePrefix.end(), base + LaserDeactivateRva) ||
+                !std::equal(LaserDisablePrefix.begin(), LaserDisablePrefix.end(), base + LaserDisableRva) ||
+                !std::equal(LaserEnablePrefix.begin(), LaserEnablePrefix.end(), base + LaserEnableRva))
+                note("world_profile_mismatch", "\"site\":\"laser\"");
+            else if (MH_CreateHook(base + LaserTickRva, reinterpret_cast<void*>(&hookLaserTick), &s.laserTick) != MH_OK || MH_EnableHook(base + LaserTickRva) != MH_OK ||
+                     MH_CreateHook(base + LaserTriggerRva, reinterpret_cast<void*>(&hookLaserTrigger), &s.laserTrigger) != MH_OK || MH_EnableHook(base + LaserTriggerRva) != MH_OK ||
+                     MH_CreateHook(base + LaserDeactivateRva, reinterpret_cast<void*>(&hookLaserDeactivate), &s.laserDeactivate) != MH_OK || MH_EnableHook(base + LaserDeactivateRva) != MH_OK) {
+                note("world_hook_failed", "\"site\":\"Laser\""); s.laserTick = s.laserTrigger = s.laserDeactivate = nullptr;
+            } else note("laser_hook_ready", "\"rva\":%u,\"trigger_rva\":%u,\"deactivate_rva\":%u", LaserTickRva, LaserTriggerRva, LaserDeactivateRva);
+        }
     }
     if (!std::equal(CheckpointTouchPrefix.begin(), CheckpointTouchPrefix.end(), base + CheckpointTouchRva)) note("world_profile_mismatch", "\"site\":\"checkpoint\"");
     else if (MH_CreateHook(base + CheckpointTouchRva, reinterpret_cast<void*>(&hookCheckpointTouch), &s.checkpointTouch) != MH_OK || MH_EnableHook(base + CheckpointTouchRva) != MH_OK) {
@@ -1203,6 +1388,8 @@ void setActive(bool on) {
     setNoPause(on);
     s.head = s.count = 0; s.sceneDone.fill(false); s.sceneSubstituted.fill(false); s.breakHead = s.breakCount = 0; s.brokenSeen.clear(); s.hurtAt.clear(); s.hurtHead = s.hurtCount = 0;
     s.soundHead = s.soundCount = 0; s.soundLastTick.fill(0);
+    s.laserHead = s.laserCount = 0; s.laserGrace.clear(); s.floorGrace.clear(); s.platformsScanned = false;
+    if (s.client) { s.switchOpHead = s.switchOpCount = 0; }
     for (auto& l : s.lifts) l.sector = -1;
     s.doors.clear(); s.reopen.clear();
     note("world_sync_active", "\"active\":%s", on ? "true" : "false");
@@ -1407,12 +1594,19 @@ bool applyMover(const Mover& m) {
     auto* sector = sectorAt(m.sector);
     if (!sector) { note("world_mover_invalid", "\"sector\":%d", m.sector); return false; }
     if (read<Byte>(sector, 0x14) & 4) {
-        if (m.reopen && s.client) {   // the host's door went back up; ours is still moving: closing -> open it again once it has closed, else it rose by itself here
+        if (s.client && (m.reopen || (m.cls == ClassDoor && reversibleDoor(m.type)))) {
+            // Host's door bounced back up OR a timed/reversible door was pressed again right after host's closed while ours is still closing.
             const auto d = s.doors.find(m.sector);
             const bool closing = d != s.doors.end() && d->second.falling;
-            if (closing) s.reopen[m.sector] = {m.type, s.ticks + 300};
-            note("world_door_reopen_received", "\"sector\":%d,\"type\":%u,\"closing_here\":%s", m.sector, m.type, closing ? "true" : "false");
-            return false;
+            if (closing) {
+                s.reopen[m.sector] = {m.type, s.ticks + 300};
+                note("world_door_reopen_received", "\"sector\":%d,\"type\":%u,\"closing_here\":true,\"reopen_flag\":%s", m.sector, m.type, m.reopen ? "true" : "false");
+                return false;
+            }
+            if (m.reopen) {
+                note("world_door_reopen_received", "\"sector\":%d,\"type\":%u,\"closing_here\":false,\"reopen_flag\":true", m.sector, m.type);
+                return false;
+            }
         }
         if (m.cls == ClassLiftImmediate && startIdleLift(m.sector)) return true; // the other player's lift is moving: start our waiting one too
         ++s.busySkips; note("world_mover_busy", "\"class\":\"%s\",\"type\":%u,\"sector\":%d", ClassName[m.cls], m.type, m.sector); return false;
@@ -1422,6 +1616,24 @@ bool applyMover(const Mover& m) {
     void* r = s.spawn(s.base + FactoryRva, reinterpret_cast<const char*>(s.base + ClassRva[m.cls]), m.type, m.sector);
     s.replaying = false;
     if (r) trackDoor(m.cls, m.type, m.sector);
+    if (!s.client && r) {
+        noteSectorMoved(m.sector);
+        // EnterSectorSpecial (0x1beb81) pairs ResetWallSwitchFromTag(ev->tag + 1) with SpawnMover("kexSlaveMoverFloor", 23, sector)
+        // and exits early once sector->flags & 4 is set. When a client triggers a type 23 plate, ReqMover arrives before the host-mirrored
+        // body enters the sector; invoke ResetWallSwitchFromTag(tag + 1) through hookResetSwitch so the tag+1 switch resets and broadcasts.
+        if (m.cls == ClassFloor && m.type == 23 && s.resetSwitch) {
+            const int evIdx = read<int>(sector, 0x30);
+            auto* evs = read<Byte*>(s.base, EventsRva);
+            const auto nEv = read<std::uint64_t>(s.base, EventCountRva);
+            if (evs && evIdx >= 0 && static_cast<std::uint64_t>(evIdx) < nEv && nEv < 20000) {
+                const Byte* ev = evs + static_cast<std::size_t>(evIdx) * 8;
+                if (read<std::int16_t>(ev) == 23) {
+                    const int tag = read<std::int16_t>(ev, 4);
+                    if (tag >= 0) reinterpret_cast<void(__fastcall*)(int)>(s.base + ResetSwitchRva)(tag + 1);
+                }
+            }
+        }
+    }
     watchSector(m.sector);
     ++s.appliedMovers;
     const auto p = probe(m.sector);
@@ -1500,11 +1712,28 @@ float floorAt(float x, float y, float z, int sector) {
     return reinterpret_cast<HeightFn>(s.base + FloorRva)(p, sec, 1);
 }
 int findSector(float x, float y, float z) {
-    if (!geometryProfile()) return -1;
-    const float p[3]{x, y, z};
-    for (std::uint64_t i = 0; i < sectorCount() && i < 8192; ++i)
-        if (reinterpret_cast<PointFn>(s.base + PointRva)(sectorAt(static_cast<std::int64_t>(i)), p, 0) == 1) return static_cast<int>(i);
-    return -1;
+    if (!geometryProfile() || !std::isfinite(x) || !std::isfinite(y)) return -1;
+    const bool haveZ = std::isfinite(z);
+    const float p[3]{x, y, haveZ ? z : 0.0f};
+    int best = -1;
+    float bestDist = 1e30f;
+    for (std::uint64_t i = 0; i < sectorCount() && i < 8192; ++i) {
+        auto* sec = sectorAt(static_cast<std::int64_t>(i));
+        if (!sec || reinterpret_cast<PointFn>(s.base + PointRva)(sec, p, 0) != 1) continue;
+        if (!haveZ) return static_cast<int>(i);
+        // Mode 0 evaluates this sector's own floor/ceiling without following vertical portals (keeps room-over-room and water layers distinct).
+        const float fl = reinterpret_cast<HeightFn>(s.base + FloorRva)(p, sec, 0);
+        const float ce = reinterpret_cast<HeightFn>(s.base + CeilingRva)(p, sec, 0);
+        if (!std::isfinite(fl) || !std::isfinite(ce)) {
+            if (best < 0) best = static_cast<int>(i);
+            continue;
+        }
+        const float probeZ = z + 4.0f;
+        if (probeZ >= fl && probeZ <= ce) return static_cast<int>(i);
+        const float dist = z < fl ? (fl - z) : (z > ce ? (z - ce) : 0.0f);
+        if (dist < bestDist) { bestDist = dist; best = static_cast<int>(i); }
+    }
+    return best;
 }
 bool teleport(Byte* a, float x, float y, float z, int sector) {
     if (!thread() || !s.installed || !a || !geometryProfile() || !std::isfinite(x + y + z)) return false;
@@ -2572,10 +2801,19 @@ void cullLocalDynamic() {
     static unsigned logged = 0; if (culled && ++logged <= 30) note("world_dynamic_culled", "\"count\":%u", culled);
 }
 bool popSwitch(int& face, int& event) {
-    if (!s.switchCount) return false;
-    const auto v = s.switchQueue[s.switchHead]; s.switchHead = (s.switchHead + 1) % s.switchQueue.size(); --s.switchCount;
-    face = v.first; event = v.second;
-    return true;
+    while (s.switchOpCount) {
+        const auto v = s.switchOpQueue[s.switchOpHead];
+        s.switchOpHead = (s.switchOpHead + 1) % s.switchOpQueue.size();
+        --s.switchOpCount;
+        if (v.reset) continue;
+        face = v.face; event = v.evOrTag;
+        return true;
+    }
+    return false;
+}
+int switchEventTag(int evIdx) {
+    if (!thread() || !s.installed) return -1;
+    return eventTag(evIdx);
 }
 bool applySwitch(int faceIdx, int evIdx) {
     if (!thread() || !s.installed || !s.client || !s.active || !s.remoteTrigger || faceIdx < 0 || evIdx < 0) return false;
@@ -2584,13 +2822,249 @@ bool applySwitch(int faceIdx, int evIdx) {
         static_cast<std::uint64_t>(evIdx) >= read<std::uint64_t>(s.base, EventCountRva)) return false;
     auto* face = faces + static_cast<std::size_t>(faceIdx) * FaceStride; auto* ev = evs + static_cast<std::size_t>(evIdx) * 8;
     const int type = read<std::int16_t>(ev);
-    if (read<std::int16_t>(face, 0x20) != evIdx || type < 200 || type > 203) { note("world_switch_refused", "\"face\":%d,\"event\":%d,\"type\":%d", faceIdx, evIdx, type); return false; }
+    if (read<std::int16_t>(face, 0x20) != evIdx || type < 200 || type > 203) { note("world_switch_refused", "\"face\":%d,\"ev\":%d,\"type\":%d", faceIdx, evIdx, type); return false; }
     static const float zero[3]{};
     ForeignScope foreign; s.switchReplay = true;
     const bool changed = reinterpret_cast<UseSwitchFn>(s.base + UseSwitchRva)(face, ev, zero) != 0;
     s.switchReplay = false;
-    note("world_switch_applied", "\"face\":%d,\"event\":%d,\"changed\":%s", faceIdx, evIdx, changed ? "true" : "false");
+    if (changed) {
+        // hookRemoteTrigger suppressed SendRemoteTrigger during switch replay; immediately apply its idempotent
+        // non-SpawnMover side effects (type 48 DropPad lift, type 23 FloorPlate reset on tag+1).
+        const int tag = read<std::int16_t>(ev, 4);
+        const auto nEv = read<std::uint64_t>(s.base, EventCountRva);
+        for (std::uint64_t i = 0; i < nEv && nEv < 20000; ++i) {
+            const Byte* other = evs + i * 8;
+            const int oType = read<std::int16_t>(other);
+            const int oSec = read<std::int16_t>(other, 2);
+            const int oTag = read<std::int16_t>(other, 4);
+            if (oType == 48 && oTag == tag) {
+                if (auto* pad = sectorThinker(oSec, DropPadVtable); pad && read<int>(pad, 0xf0) == 2)
+                    padMove(pad, 3, 6);
+            } else if (oType == 23 && oTag + 1 == tag) {
+                if (auto* fm = sectorThinker(oSec, FloorMoverVtable)) {
+                    const int st = read<int>(fm, 0xdc);
+                    if ((st == 1 || st == 3) && toggleFloorProfileOk()) {
+                        reinterpret_cast<void(__fastcall*)(void*)>(s.base + ToggleFloorRva)(fm);
+                        s.floorGrace[oSec] = s.ticks;
+                    }
+                }
+            } else if (oType == 25 && oTag == tag) {
+                if (auto* fm = sectorThinker(oSec, FloorMoverVtable); fm && toggleFloorProfileOk()) {
+                    reinterpret_cast<void(__fastcall*)(void*)>(s.base + ToggleFloorRva)(fm);
+                    s.floorGrace[oSec] = s.ticks;
+                }
+            }
+        }
+    }
+    note("world_switch_applied", "\"face\":%d,\"ev\":%d,\"changed\":%s", faceIdx, evIdx, changed ? "true" : "false");
     return changed;
+}
+bool applySwitchHost(int faceIdx, int evIdx) {
+    if (!thread() || !s.installed || s.client || !s.active || !s.useSwitch || faceIdx < 0 || evIdx < 0) return false;
+    auto* faces = read<Byte*>(s.base, FacesRva); auto* evs = read<Byte*>(s.base, EventsRva);
+    if (!faces || !evs || static_cast<std::uint64_t>(faceIdx) >= read<std::uint64_t>(s.base, FaceCountRva) ||
+        static_cast<std::uint64_t>(evIdx) >= read<std::uint64_t>(s.base, EventCountRva)) return false;
+    auto* face = faces + static_cast<std::size_t>(faceIdx) * FaceStride; auto* ev = evs + static_cast<std::size_t>(evIdx) * 8;
+    const int type = read<std::int16_t>(ev);
+    if (read<std::int16_t>(face, 0x20) != evIdx || type < 200 || type > 203) { note("world_switch_host_refused", "\"face\":%d,\"ev\":%d,\"type\":%d", faceIdx, evIdx, type); return false; }
+    static const float zero[3]{};
+    // Call through hookUseSwitch WITHOUT switchReplay so SendRemoteTrigger executes AND EvSwitch is broadcast if it changed.
+    // UseWallSwitch is idempotent (only flips OFF->ON): if P2's native BUTTON_USE already flipped it, this returns false cleanly.
+    ForeignScope foreign;
+    const bool changed = reinterpret_cast<UseSwitchFn>(s.base + UseSwitchRva)(face, ev, zero) != 0;
+    note("world_switch_host_applied", "\"face\":%d,\"ev\":%d,\"tag\":%d,\"changed\":%s", faceIdx, evIdx, eventTag(evIdx), changed ? "true" : "false");
+    return changed;
+}
+bool popSwitchOp(SwitchOp& out) {
+    if (!s.switchOpCount) return false;
+    out = s.switchOpQueue[s.switchOpHead];
+    s.switchOpHead = (s.switchOpHead + 1) % s.switchOpQueue.size();
+    --s.switchOpCount;
+    return true;
+}
+bool applySwitchReset(int tag) {
+    if (!thread() || !s.installed || !s.client || !s.active || !s.resetSwitch || tag < 0) return false;
+    ForeignScope foreign; s.resetReplay = true;
+    reinterpret_cast<void(__fastcall*)(int)>(s.resetSwitch)(tag);
+    s.resetReplay = false;
+    s.laserGrace.erase(tag);
+    if (tag > 0) s.laserGrace.erase(tag - 1);
+    auto* evs = read<Byte*>(s.base, EventsRva);
+    const auto nEv = read<std::uint64_t>(s.base, EventCountRva);
+    for (std::uint64_t i = 0; evs && i < nEv && nEv < 20000; ++i) {
+        const Byte* ev = evs + i * 8;
+        if (read<std::int16_t>(ev) == 23 && read<std::int16_t>(ev, 4) == tag) {
+            const int oSec = read<std::int16_t>(ev, 2);
+            if (sectorThinker(oSec, FloorMoverVtable)) s.floorGrace[oSec] = s.ticks;
+        }
+    }
+    note("world_switch_reset_applied", "\"tag\":%d", tag);
+    return true;
+}
+namespace {
+void scanPlatforms() {
+    if (s.platformsScanned) return;
+    s.platformsScanned = true; s.floatSectors.clear(); s.padSectors.clear(); s.floorEvents.clear(); s.lasers.clear();
+    const auto n = sectorCount();
+    for (std::uint64_t i = 0; i < n && n <= 8192; ++i) {
+        if (sectorThinker(static_cast<int>(i), FloatingVtable)) s.floatSectors.push_back(static_cast<int>(i));
+        if (sectorThinker(static_cast<int>(i), DropPadVtable)) s.padSectors.push_back(static_cast<int>(i));
+    }
+    auto* evs = read<Byte*>(s.base, EventsRva);
+    const auto nEv = read<std::uint64_t>(s.base, EventCountRva);
+    for (std::uint64_t i = 0; evs && i < nEv && nEv < 20000; ++i) {
+        const Byte* ev = evs + i * 8;
+        const int type = read<std::int16_t>(ev);
+        const int sec = read<std::int16_t>(ev, 2);
+        if ((type != 23 && type != 25) || sec < 0 || static_cast<std::uint64_t>(sec) >= n || sec > 32767) continue;
+        if (std::none_of(s.floorEvents.begin(), s.floorEvents.end(), [&](const State::FloorEvent& f) { return f.sector == sec; })) {
+            s.floorEvents.push_back({sec, type});
+            if (s.client) {
+                const auto pr = probe(sec);
+                if (pr.valid && std::isfinite(pr.floorD)) s.floorOrigZ.emplace(sec, -pr.floorD);
+            }
+        }
+    }
+    auto* actors = read<Byte*>(s.base, MapActorsRva);
+    const auto actorCount = read<std::uint64_t>(s.base, MapActorCountRva);
+    forEachActor([&](Byte* a, int) {
+        if (read<Byte*>(a) != s.base + LaserVtable || read<Byte>(a, 0x40)) return false;
+        const int id = read<int>(a, 0x180);
+        if (id < 0 || id > 32767) return false;
+        int tag = -1;
+        if (actors && static_cast<std::uint64_t>(id) < actorCount && actorCount < 100000)
+            tag = read<std::int16_t>(actors + static_cast<std::size_t>(id) * MapActorStride + 10);
+        s.lasers.push_back({id, tag, read<Byte>(a, 0x1b8) != 0});
+        return false;
+    });
+    note("world_platforms", "\"floating\":%zu,\"drop_pads\":%zu,\"floors\":%zu,\"lasers\":%zu", s.floatSectors.size(), s.padSectors.size(), s.floorEvents.size(), s.lasers.size());
+}
+void pollLasers() {
+    if (s.client || !s.installed) return;
+    scanPlatforms();
+    if (s.lasers.empty()) return;
+    forEachActor([&](Byte* a, int) {
+        if (read<Byte*>(a) != s.base + LaserVtable || read<Byte>(a, 0x40)) return false;
+        const int id = read<int>(a, 0x180);
+        for (auto& t : s.lasers) {
+            if (t.id != id) continue;
+            const bool active = read<Byte>(a, 0x1b8) != 0;
+            if (active != t.active) {
+                t.active = active;
+                const float timer = active ? 0.0f : read<float>(a, 0x1bc);
+                if (s.laserCount < s.laserQueue.size())
+                    s.laserQueue[(s.laserHead + s.laserCount++) % s.laserQueue.size()] = {static_cast<std::int16_t>(id), active, timer};
+                note("world_laser_changed", "\"id\":%d,\"tag\":%d,\"active\":%s,\"timer\":%.1f", id, t.tag, active ? "true" : "false", timer);
+            }
+            break;
+        }
+        return false;
+    });
+}
+}
+bool popLaser(Laser& out) {
+    if (!s.laserCount) return false;
+    out = s.laserQueue[s.laserHead];
+    s.laserHead = (s.laserHead + 1) % s.laserQueue.size();
+    --s.laserCount;
+    return true;
+}
+int collectLasers(Laser* out, int max) {
+    if (!thread() || !s.installed || s.client || !out || max <= 0) return 0;
+    scanPlatforms(); // initialize laser baseline on tick 1 so joinSerial and next tick's pollLasers never miss a transition
+    int n = 0;
+    forEachActor([&](Byte* a, int) {
+        if (n >= max) return true;
+        if (read<Byte*>(a) != s.base + LaserVtable || read<Byte>(a, 0x40)) return false;
+        const int id = read<int>(a, 0x180);
+        if (id < 0 || id > 32767) return false;
+        const bool active = read<Byte>(a, 0x1b8) != 0;
+        out[n++] = {static_cast<std::int16_t>(id), active, active ? 0.0f : read<float>(a, 0x1bc)};
+        return false;
+    });
+    return n;
+}
+bool applyLaser(int id, bool active, float timer, bool reliable) {
+    if (!thread() || !s.installed || !s.client || !s.active || id < 0 || id > 32767) return false;
+    static bool profileChecked = false, profileOk = false;
+    if (!profileChecked) {
+        profileChecked = true;
+        profileOk = std::equal(LaserDisablePrefix.begin(), LaserDisablePrefix.end(), s.base + LaserDisableRva) &&
+                    std::equal(LaserEnablePrefix.begin(), LaserEnablePrefix.end(), s.base + LaserEnableRva);
+        if (!profileOk) note("world_profile_mismatch", "\"site\":\"laser_beam\"");
+    }
+    if (!profileOk) return false;
+    Byte* found = nullptr;
+    forEachActor([&](Byte* a, int) {
+        if (read<Byte*>(a) != s.base + LaserVtable || read<Byte>(a, 0x40) || read<int>(a, 0x180) != id) return false;
+        found = a;
+        return true;
+    });
+    if (!found) return false;
+    int tag = -1;
+    auto* actors = read<Byte*>(s.base, MapActorsRva);
+    const auto actorCount = read<std::uint64_t>(s.base, MapActorCountRva);
+    if (actors && static_cast<std::uint64_t>(id) < actorCount && actorCount < 100000)
+        tag = read<std::int16_t>(actors + static_cast<std::size_t>(id) * MapActorStride + 10);
+    if (tag >= 0) {
+        if (!reliable) {
+            const auto it = s.laserGrace.find(tag);
+            if (it != s.laserGrace.end() && s.ticks - it->second < 60) return false;
+        } else {
+            s.laserGrace[tag] = s.ticks; // protect reliable EvLaser against an older unreliable WorldSnapshot on channel 1
+        }
+    }
+    const bool localActive = read<Byte>(found, 0x1b8) != 0;
+    const bool changed = localActive != active;
+    if (changed) {
+        using BeamFn = void(__fastcall*)(void*);
+        reinterpret_cast<BeamFn>(s.base + (active ? LaserEnableRva : LaserDisableRva))(found);
+    }
+    if (!active && std::isfinite(timer)) {
+        auto* localTimer = reinterpret_cast<float*>(found + 0x1bc);
+        const float synced = timer > 1.5f ? timer : 2.0f;
+        if (changed || !std::isfinite(*localTimer) || std::fabs(*localTimer - synced) > 15.0f) *localTimer = synced;
+    }
+    if (changed) note("world_laser_applied", "\"id\":%d,\"tag\":%d,\"active\":%s,\"timer\":%.1f,\"reliable\":%s", id, tag, active ? "true" : "false", timer, reliable ? "true" : "false");
+    return changed;
+}
+void debugSwitch() {
+    if (!thread() || !s.installed || (s.client && !s.active) || !s.useSwitch) return;
+    static bool armed = true;
+    char spec[64]{}, file[MAX_PATH]{};
+    const char* envSpec = s.client ? "PSE_DEBUG_SWITCH_CLIENT" : "PSE_DEBUG_SWITCH";
+    const char* envFile = s.client ? "PSE_DEBUG_SWITCH_CLIENT_FILE" : "PSE_DEBUG_SWITCH_FILE";
+    if (!GetEnvironmentVariableA(envSpec, spec, sizeof(spec)) || !GetEnvironmentVariableA(envFile, file, sizeof(file))) return;
+    const bool exists = GetFileAttributesA(file) != INVALID_FILE_ATTRIBUTES;
+    if (!exists) { armed = true; return; }
+    if (!armed) return;
+    armed = false;
+    int faceIdx = -1, evIdx = -1;
+    if (sscanf_s(spec, "%d,%d", &faceIdx, &evIdx) != 2) { faceIdx = -1; evIdx = std::atoi(spec); }
+    auto* faces = read<Byte*>(s.base, FacesRva); auto* evs = read<Byte*>(s.base, EventsRva);
+    const auto fCount = read<std::uint64_t>(s.base, FaceCountRva), eCount = read<std::uint64_t>(s.base, EventCountRva);
+    if (!faces || !evs || evIdx < 0 || static_cast<std::uint64_t>(evIdx) >= eCount || eCount >= 20000) {
+        note("world_debug_switch", "\"ok\":false,\"face\":%d,\"ev\":%d", faceIdx, evIdx); return;
+    }
+    auto* ev = evs + static_cast<std::size_t>(evIdx) * 8;
+    static const float zero[3]{};
+    bool changed = false;
+    if (faceIdx >= 0 && static_cast<std::uint64_t>(faceIdx) < fCount) {
+        changed = reinterpret_cast<UseSwitchFn>(s.base + UseSwitchRva)(faces + static_cast<std::size_t>(faceIdx) * FaceStride, ev, zero) != 0;
+    } else {
+        for (std::uint64_t i = 0; i < fCount && fCount < 200000; ++i) {
+            auto* f = faces + i * FaceStride;
+            if (read<std::int16_t>(f, 0x20) != evIdx) continue;
+            if (faceIdx < 0) faceIdx = static_cast<int>(i);
+            if (reinterpret_cast<UseSwitchFn>(s.base + UseSwitchRva)(f, ev, zero) != 0) {
+                faceIdx = static_cast<int>(i);
+                changed = true;
+                break;
+            }
+        }
+    }
+    note("world_debug_switch", "\"ok\":%s,\"face\":%d,\"ev\":%d,\"tag\":%d,\"changed\":%s,\"role\":\"%s\"",
+        faceIdx >= 0 ? "true" : "false", faceIdx, evIdx, eventTag(evIdx), changed ? "true" : "false", s.client ? "client" : "host");
 }
 // Сдвиг плоскости сектора (0x1ce510: сектор, потолок?, дельта по высоте) — то, чем тики дверей/лифтов двигают пол (dl=0) и потолок (dl=1):
 // вместе с плоскостью двигает вершины граней сектора. Высота плоскости — +0x18 у плоскости пола (+0x68) / потолка (+0x70).
@@ -2598,6 +3072,15 @@ constexpr std::uint32_t MovePlaneRva = 0x1ce510;
 constexpr std::array<Byte, 16> MovePlanePrefix{0x48, 0x8b, 0xc4, 0x88, 0x50, 0x10, 0x48, 0x89, 0x48, 0x08, 0x55, 0x56, 0x57, 0x41, 0x56, 0x48};
 std::unordered_map<int, std::uint64_t> sectorBusySince; // клиент: сектор -> последний тик, когда в нём работал свой механизм
 std::vector<bool> sectorEverMoved;                      // хост: сектор двигался в этом мире
+namespace {
+void noteSectorMoved(int sector) {
+    if (s.client || sector < 0) return;
+    const auto count = sectorCount();
+    if (!count || count > 8192 || static_cast<std::uint64_t>(sector) >= count) return;
+    if (sectorEverMoved.size() != count) sectorEverMoved.assign(static_cast<std::size_t>(count), false);
+    sectorEverMoved[static_cast<std::size_t>(sector)] = true;
+}
+}
 int collectSectors(SectorState* out, int max, bool movingOnly) {
     if (!thread() || !s.installed || s.client) return 0;
     const auto count = sectorCount();
@@ -2618,20 +3101,25 @@ int collectSectors(SectorState* out, int max, bool movingOnly) {
 void applySectors(const SectorState* in, int count) {
     if (!thread() || !s.installed || !s.client || !s.active || count <= 0) return;
     if (!std::equal(MovePlanePrefix.begin(), MovePlanePrefix.end(), s.base + MovePlaneRva)) { static bool once = false; if (!once) { once = true; note("world_profile_mismatch", "\"site\":\"move_plane\""); } return; }
+    scanPlatforms(); // capture initial map-load floor heights (floorOrigZ) before MovePlane adjusts any sector
     using MovePlane = void(__fastcall*)(void*, bool, float);
     static unsigned logged = 0;
     for (int i = 0; i < count; ++i) {
         const auto& h = in[i];
         auto* sec = sectorAt(h.sector);
-        if (!sec || !read<Byte*>(sec, 0x68) || !read<Byte*>(sec, 0x70)) continue;
+        auto* floorFace = sec ? read<Byte*>(sec, 0x68) : nullptr;
+        auto* ceilFace = sec ? read<Byte*>(sec, 0x70) : nullptr;
+        if (!sec || !floorFace || !ceilFace) continue;
         if (read<Byte>(sec, 0x14) & 4) { sectorBusySince[h.sector] = s.ticks; continue; } // its own door/lift moves now: let it finish
         const auto busy = sectorBusySince.find(h.sector);
         if (busy != sectorBusySince.end() && s.ticks - busy->second < 90) continue;
         const auto p = probe(h.sector);
-        const float df = h.floor - p.floorD, dc = h.ceiling - p.ceilingD;
-        if (!std::isfinite(df) || !std::isfinite(dc) || (std::fabs(df) <= 0.5f && std::fabs(dc) <= 0.5f)) continue;
-        if (std::fabs(df) > 0.5f) reinterpret_cast<MovePlane>(s.base + MovePlaneRva)(sec, false, df);
-        if (std::fabs(dc) > 0.5f) reinterpret_cast<MovePlane>(s.base + MovePlaneRva)(sec, true, dc);
+        const float nfz = read<float>(floorFace, 0x14), ncz = read<float>(ceilFace, 0x14);
+        const float dzf = planeMoveDelta(p.floorD, h.floor, nfz);
+        const float dzc = planeMoveDelta(p.ceilingD, h.ceiling, ncz);
+        if (dzf == 0.0f && dzc == 0.0f) continue;
+        if (dzf != 0.0f) reinterpret_cast<MovePlane>(s.base + MovePlaneRva)(sec, false, dzf);
+        if (dzc != 0.0f) reinterpret_cast<MovePlane>(s.base + MovePlaneRva)(sec, true, dzc);
         if (++logged <= 60) note("world_sector_corrected", "\"sector\":%d,\"floor\":[%.1f,%.1f],\"ceiling\":[%.1f,%.1f]", h.sector, p.floorD, h.floor, p.ceilingD, h.ceiling);
     }
 }
@@ -2641,6 +3129,16 @@ int collectPlatforms(Platform* out, int max) {
     int n = 0;
     for (const int sec : s.floatSectors) if (n < max) if (auto* p = sectorThinker(sec, FloatingVtable)) out[n++] = {static_cast<std::int16_t>(sec), 1, static_cast<std::uint32_t>(read<int>(p, 0xe8))};
     for (const int sec : s.padSectors) if (n < max) if (auto* p = sectorThinker(sec, DropPadVtable)) out[n++] = {static_cast<std::int16_t>(sec), 2, static_cast<std::uint32_t>(read<int>(p, 0xf0))};
+    for (const auto& fe : s.floorEvents) {
+        if (n >= max) break;
+        auto* fm = sectorThinker(fe.sector, FloorMoverVtable);
+        out[n++] = {static_cast<std::int16_t>(fe.sector), 4, fm ? static_cast<std::uint32_t>(read<int>(fm, 0xdc)) : 0u};
+    }
+    if (n < max && !s.lasers.empty()) {
+        Laser ls[128];
+        const int lc = collectLasers(ls, (std::min)(128, max - n));
+        for (int i = 0; i < lc && n < max; ++i) out[n++] = {ls[i].id, 3, packLaser(ls[i].active, ls[i].timer)};
+    }
     return n;
 }
 void applyPlatforms(const Platform* in, int count) {
@@ -2663,13 +3161,48 @@ void applyPlatforms(const Platform* in, int count) {
             else if (local == 2 && (host == 3 || host == 0)) padMove(pad, 3, 6);            // у хоста поднята рычагом: поднять
             else continue;
             if (++logged <= 40) note("world_drop_pad_synced", "\"sector\":%d,\"local_state\":%d,\"host_state\":%d", p.sector, local, host);
+        } else if (p.kind == 3) {
+            bool active = false; float timer = 0.0f;
+            unpackLaser(p.value, active, timer);
+            applyLaser(p.sector, active, timer, false);
+        } else if (p.kind == 4) {
+            const auto gr = s.floorGrace.find(p.sector);
+            if (gr != s.floorGrace.end() && s.ticks - gr->second < 60) continue;
+            const int host = static_cast<int>(p.value);
+            const bool hostDown = host == 1 || host == 3;
+            if (auto* fm = sectorThinker(p.sector, FloorMoverVtable)) {
+                const int local = read<int>(fm, 0xdc);
+                const bool localDown = local == 1 || local == 3;
+                if (localDown != hostDown && toggleFloorProfileOk()) {
+                    reinterpret_cast<void(__fastcall*)(void*)>(s.base + ToggleFloorRva)(fm);
+                    if (++logged <= 40) note("world_floor_synced", "\"sector\":%d,\"local_state\":%d,\"host_state\":%d", p.sector, local, host);
+                }
+            } else if (hostDown) {
+                scanPlatforms();
+                const bool isPlate23 = std::any_of(s.floorEvents.begin(), s.floorEvents.end(),
+                    [&](const State::FloorEvent& f) { return f.sector == p.sector && f.type == 23; });
+                auto* sec = isPlate23 ? sectorAt(p.sector) : nullptr;
+                if (sec && !(read<Byte>(sec, 0x14) & 4)) {
+                    applyMover(Mover{static_cast<std::uint8_t>(ClassFloor), 23, p.sector});
+                    // If applySectors already lowered this plate before Platform kind 4 arrived, kexSlaveMoverFloor::Spawn
+                    // captured the lowered floor as startZ (+0xd0). Restore map-load origFloorZ so a later ToggleFloor reset rises back up.
+                    if (auto* spawnedFm = sectorThinker(p.sector, FloorMoverVtable)) {
+                        const auto oz = s.floorOrigZ.find(p.sector);
+                        if (oz != s.floorOrigZ.end() && std::isfinite(oz->second))
+                            *reinterpret_cast<float*>(spawnedFm + 0xd0) = oz->second;
+                    }
+                    if (++logged <= 40) note("world_floor_synced", "\"sector\":%d,\"local_state\":0,\"host_state\":%d,\"spawned\":true", p.sector, host);
+                }
+            }
         }
     }
 }
 void resetWorld() {
     sectorBusySince.clear(); sectorEverMoved.clear(); mirrors.clear(); deadMirrors.clear(); dynAiSeen.clear(); s.enemyHostSeen.clear();
     if (!thread()) return;
-    s.switchHead = s.switchCount = 0; s.platformsScanned = false; s.floatSectors.clear(); s.padSectors.clear();
+    s.switchOpHead = s.switchOpCount = 0; s.resetSuppressedLogged = 0;
+    s.lasers.clear(); s.laserHead = s.laserCount = 0; s.laserGrace.clear(); s.floorGrace.clear(); s.floorOrigZ.clear();
+    s.platformsScanned = false; s.floatSectors.clear(); s.padSectors.clear(); s.floorEvents.clear();
     s.enemySeen.clear(); s.goneHead = s.goneCount = 0; s.pickupHead = s.pickupCount = 0;
     hostDynIds.clear(); hostProjIds.clear(); dynSeen.clear(); dynMine.clear(); dynHold.clear();
     s.enemyDeadAt.clear(); s.spawnerFired.clear(); s.deathHead = s.deathCount = 0;

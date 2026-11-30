@@ -169,7 +169,15 @@ struct Session {
     std::vector<int> hurtPending; // enemies another player wounded at the host: the native hit flash here
     std::vector<std::pair<int,bool>> deathPending; // enemies that died at the host (wire number, extreme death): the same native death here
     int difficultyPending{-1}; // the host's difficulty (EvDifficulty), adopted when the world is ready
-    std::vector<std::pair<int,int>> switchPending; // (face, event) of switches pressed at the host: their texture here
+    struct WorldOp {
+        enum class Kind : std::uint8_t { Switch, SwitchReset, Laser, Mover };
+        Kind kind{Kind::Switch};
+        int a{}, b{};
+        bool active{};
+        float timer{};
+        pse::world::Mover mover{};
+    };
+    std::vector<WorldOp> worldOpsPending; // ordered EvSwitch / EvSwitchReset / EvLaser / EvMover from the host, applied inside worldStep()
     std::array<std::uint16_t,8> hostAmmo{};std::uint8_t hostOwned{};bool hostLoadoutValid{}; // P2's real ammo / owned weapons (host) -> this client's Player
     int hostHealth{};bool hostHealthValid{},vitalsSynced{}; // Milestone 3: the host decides this player's health (P2 takes real AI damage there)
     std::uint8_t slot{};std::uint32_t gen{},epoch{};
@@ -243,7 +251,7 @@ struct Session {
             const auto id=static_cast<std::uint8_t>(i);
             if(!proxies.proxy(id)) { retireMask58&=~bit;continue; }
             if(!proxies.slotQuiescent(id)) continue;
-            if(pse::native_proxy::rearmSlot(i) && proxies.resetSlot(id)) { retireMask58&=~bit;log("proxy_slot_reset","\"slot\":%u",i); }
+            if(pse::native_proxy::rearmSlot(i) && proxies.resetSlot(id)) { retireMask58&=~bit;removeAppliedMask58&=~bit;log("proxy_slot_reset","\"slot\":%u",i); }
             else if(++retireRefused58%120==1) log("proxy_slot_reset_refused","\"slot\":%u,\"attempts\":%llu",i,static_cast<unsigned long long>(retireRefused58));
         }
     }
@@ -285,11 +293,15 @@ struct Session {
                 p.targetSlot(),toString(a),toString(before),toString(p.state()),toString(p.quarantineReason()),p.handle() ? p.handle() : p.orphanedHandle(),t.sequence,t.serverTick,t.mapEpoch,t.connectionGeneration,t.entityId,t.entityGeneration,t.coalesced,t.x,t.y,t.z,t.yaw,
                 snapshot55::bits(t.x),snapshot55::bits(t.y),snapshot55::bits(t.z),snapshot55::bits(t.yaw),g.ticks,ctx.simulationStep?"true":"false",ctx.sectorsReady?"true":"false",p.spawnCalls(),p.updateCalls(),p.removeCalls(),p.retiredCount(),p.localGeneration());
         });
-        // A proxy that faulted on its own (quarantine) is replaced by a fresh one, like a respawned player's: that player is not left invisible
-        // for the rest of the level (native_proxy::rearmSlot allows it a few times per world).
+        // A proxy that faulted on its own (quarantine) or retired cleanly (ABSENT with used spawn budget or a latched
+        // disconnect/remove flag while the session is still live) is replaced by a fresh one: otherwise that player stayed invisible.
         proxies.forEach([&](VisualProxyStateMachine& p) {
             const auto bit=1u<<p.targetSlot();
-            if(p.state()==VisualProxyState::QUARANTINED && !p.teardownBarrier() && !(retireMask58&bit)) retireProxy58(p.targetSlot(),"quarantined");
+            if(p.teardownBarrier() || p.shutdownLatched() || (retireMask58&bit)) return;
+            if(p.state()==VisualProxyState::QUARANTINED) retireProxy58(p.targetSlot(),"quarantined");
+            else if(active && readySent && baseline && p.state()==VisualProxyState::ABSENT &&
+                (p.spawnCalls()>0 || p.disconnected() || p.removeRequested()))
+                retireProxy58(p.targetSlot(),"retired_rebuild");
         });
         sweepRetired58();
         unsigned st=0;proxies.forEach([&](VisualProxyStateMachine& p) { if(!st) st=static_cast<unsigned>(p.state())+1; }); // first (lowest slot) proxy
@@ -316,7 +328,7 @@ struct Session {
         // follows the host's level through followCheck when the host's binding changes.
         if(!followMap.empty()) log("client_order_superseded","\"order\":\"%s\"",followMap.c_str());
         followMap.clear();
-        readySent=baseline=false;exitSent=false;followedByUs=false;exitTick=0;worldPending.clear();
+        readySent=baseline=false;exitSent=false;followedByUs=false;exitTick=0;worldPending.clear();worldOpsPending.clear();
         hostHealthValid=vitalsSynced=hostLoadoutValid=false;
         mapGate.newWorld();
 #ifdef PSE_FEATURE_VISUAL_PROXY
@@ -330,7 +342,7 @@ struct Session {
     // the host builds this player's body afresh (generation 1), every other player's proxy is replaced by its next snapshot.
     void newBindingState() {
         ++bindings;
-        worldKeysPending=0;scriptPending.clear();breakPending.clear();soundPending.clear();gonePending.clear();deathPending.clear();hurtPending.clear();mapRevealPending=false;pickupPending.clear();switchPending.clear();
+        worldKeysPending=0;scriptPending.clear();breakPending.clear();soundPending.clear();gonePending.clear();deathPending.clear();hurtPending.clear();mapRevealPending=false;pickupPending.clear();worldOpsPending.clear();
         itemBackPending.clear();teamPending.clear(); // (equipPending stays: the host's gear is this player's, whatever world it arrives in)
         for(auto& k:pse::ui::shared().kills) k.store(0,std::memory_order_release); // the host sends this world's kill table
         hostHealthValid=vitalsSynced=hostLoadoutValid=false;worldPending.clear();
@@ -358,13 +370,16 @@ struct Session {
         if(e.eventType==w::EvEnemyDeath && e.eventValue>=0 && deathPending.size()<256) { deathPending.push_back({e.eventValue,e.targetEntityId!=0});return; }
         if(e.eventType==w::EvPickup && e.eventValue>=0 && pickupPending.size()<512) { pickupPending.push_back(e.eventValue);return; }
         if(e.eventType==w::EvDifficulty && e.eventValue>=0 && e.eventValue<8) { difficultyPending=e.eventValue;return; }
-        if(e.eventType==w::EvSwitch && e.eventValue>=0 && switchPending.size()<256) { switchPending.push_back({e.eventValue,static_cast<int>(e.targetEntityId)});return; }
+        if(e.eventType==w::EvSwitch && e.eventValue>=0 && worldOpsPending.size()<512) { WorldOp op;op.kind=WorldOp::Kind::Switch;op.a=e.eventValue;op.b=static_cast<int>(e.targetEntityId);worldOpsPending.push_back(op);return; }
+        if(e.eventType==w::EvSwitchReset && e.eventValue>=0 && worldOpsPending.size()<512) { WorldOp op;op.kind=WorldOp::Kind::SwitchReset;op.a=e.eventValue;worldOpsPending.push_back(op);return; }
+        if(e.eventType==w::EvLaser && e.eventValue>=0 && worldOpsPending.size()<512) { WorldOp op;op.kind=WorldOp::Kind::Laser;op.a=e.eventValue;w::unpackLaser(e.targetEntityId,op.active,op.timer);worldOpsPending.push_back(op);return; }
         if(e.eventType==w::EvBreak && e.eventValue>=0 && breakPending.size()<64) { breakPending.push_back(e.eventValue);return; } // another player broke a vase/urn
         if(e.eventType==w::EvAchievement && e.eventValue>=0 && e.eventValue<20) { achPending|=1u<<e.eventValue;return; } // another player earned it
         if(e.eventType==w::EvScript && e.eventValue>0 && e.eventValue<256 && scriptPending.size()<16) { scriptPending.push_back(w::unpackScript(e.eventValue,e.sourceEntityId,static_cast<std::uint16_t>(e.targetEntityId)));return; } // another player crossed a story trigger
         static const bool dropMovers=[]{char v[8]{};return GetEnvironmentVariableA("PSE_DEBUG_DROP_MOVERS",v,sizeof(v))>0 && v[0]=='1';}(); // smoke only: as if the relay was lost
-        if(e.eventType==w::EvMover && worldReady() && !dropMovers)
-            w::applyMover(w::moverFromWire(static_cast<std::uint32_t>(e.eventValue),e.targetEntityId));
+        // Queue EvMover into the same in-tick world-op queue (applied inside worldStep() before end-of-tick drain, preserving host order).
+        // Skip self-echo when the host relays our own ReqMover to other clients (sourceEntityId == slot); host-originated movers carry sourceEntityId == 0.
+        if(e.eventType==w::EvMover && !dropMovers && e.sourceEntityId!=slot && worldOpsPending.size()<512) { WorldOp op;op.kind=WorldOp::Kind::Mover;op.mover=w::moverFromWire(static_cast<std::uint32_t>(e.eventValue),e.targetEntityId);worldOpsPending.push_back(op); }
     }
     // The host's world snapshots of this frame, applied by worldStep() inside the next world tick.
     std::vector<pse::BridgeWorldSnapshot> worldPending;
@@ -394,11 +409,11 @@ struct Session {
                         d.anim=static_cast<std::uint16_t>(ent.meta>>16);d.frame=static_cast<std::uint16_t>(ent.meta&0xffff);
                     }
                     pse::world::applyDynamic(dlist,dn);
-                    pse::world::Platform plat[24];int pln=0; // floating platform ticks / drop pad states of the host (type 4)
-                    for(const auto& ent:ws->entities) if(ent.type==4 && pln<24 && ent.entityId<32768) plat[pln++]={static_cast<std::int16_t>(ent.entityId),static_cast<std::uint8_t>(ent.subType),ent.meta};
+                    pse::world::Platform plat[160];int pln=0; // floating platform ticks / drop pad states / laser beams / toggle floors of the host (type 4)
+                    for(const auto& ent:ws->entities) if(ent.type==4 && pln<160 && ent.entityId<32768) plat[pln++]={static_cast<std::int16_t>(ent.entityId),static_cast<std::uint8_t>(ent.subType),ent.meta};
                     pse::world::applyPlatforms(plat,pln);
-                    pse::world::SectorState sect[48];int sn=0; // sector heights of the host (type 5, stage 4)
-                    for(const auto& ent:ws->entities) if(ent.type==5 && sn<48 && ent.entityId<32768) sect[sn++]={static_cast<std::int16_t>(ent.entityId),ent.posX,ent.posY};
+                    pse::world::SectorState sect[160];int sn=0; // sector heights of the host (type 5, stage 4)
+                    for(const auto& ent:ws->entities) if(ent.type==5 && sn<160 && ent.entityId<32768) sect[sn++]={static_cast<std::int16_t>(ent.entityId),ent.posX,ent.posY};
                     pse::world::applySectors(sect,sn);
     }
     // The host's world on this machine changes only INSIDE a world tick: called from the local player's Update, before the engine moves
@@ -477,8 +492,17 @@ struct Session {
             }
             difficultyPending=-1;
         }
-        for(const auto& [f,ev]:switchPending) w::applySwitch(f,ev);
-        switchPending.clear();
+        for(const auto& op:worldOpsPending) {
+            switch(op.kind) {
+                case WorldOp::Kind::Switch: w::applySwitch(op.a,op.b); break;
+                case WorldOp::Kind::SwitchReset: w::applySwitchReset(op.a); break;
+                case WorldOp::Kind::Laser: w::applyLaser(op.a,op.active,op.timer,true); break;
+                case WorldOp::Kind::Mover: w::applyMover(op.mover); break;
+            }
+        }
+        worldOpsPending.clear();
+        w::debugSwitch();
+        for(int f,ev;w::popSwitch(f,ev);) sendWorld(w::ReqSwitch,static_cast<std::uint32_t>(f),static_cast<std::uint32_t>(ev));
         for(const int id:breakPending) w::applyBreak(id);
         breakPending.clear();
         w::retryBreaks();
@@ -645,7 +669,12 @@ struct Session {
                 // Not applied here: replica actors are spawned/removed only inside a world tick (worldStep from the player's Update), see there.
                 if(ws->mapEpoch==epoch && worldReady() && ws->snapshotSequence>=lastEnemySequence) {
                     lastEnemySequence=ws->snapshotSequence;
-                    if(worldPending.size()>=32) worldPending.erase(worldPending.begin());
+                    if(worldPending.size()>=128) {
+                        auto victim=std::find_if(worldPending.begin(),worldPending.end(),[](const pse::BridgeWorldSnapshot& b){
+                            return std::none_of(b.entities.begin(),b.entities.end(),[](const auto& ent){ return ent.type==4 || ent.type==5; });
+                        });
+                        worldPending.erase(victim!=worldPending.end()?victim:worldPending.begin());
+                    }
                     worldPending.push_back(*ws);
                 }
 #ifdef PSE_FEATURE_SNAPSHOT
@@ -730,7 +759,7 @@ struct Session {
         }
 #endif
     }
-    void sample(bool valid) {
+    void sample(bool poseValid,bool inputValid) {
         if(!active || stopped) return;
         const bool ready16=readySent&&baseline&&mapGate.snapshotEligible(gen,epoch)&&gameplay()&&!g.failed&&g.localThisTick==1;
         if(ready16&&!restart16.install(g.base,g.tid)){block("p16_restart_install");return;}
@@ -750,27 +779,38 @@ struct Session {
             }
         }
         pse::BridgeClientInputSample s;s.slotId=slot;s.connectionGeneration=gen;s.sampleOrdinal=++g.ordinal;s.sampledSteadyNs=steadyNs();s.simulationTick=g.ticks;
-        s.valid=valid && baseline;s.moveForward=s.valid ? (g.forwardHeld?1.0f:0.0f)-(g.backHeld?1.0f:0.0f) : 0.0f;
+        // Keep mirroring this client's live puppet pose/sector to the host even when unfocused or in Esc/F7 UI
+        // (while buttons/axes stay strictly neutral whenever inputValid is false), so P2's host body never freezes
+        // out of sync on moving platforms, knockback, teleports, or walk-over triggers.
+        s.valid=poseValid && baseline;
+        const bool sendInputs=s.valid && inputValid;
+        s.moveForward=sendInputs ? (g.forwardHeld?1.0f:0.0f)-(g.backHeld?1.0f:0.0f) : 0.0f;
         if(s.valid) {
-            // Full input (v1.14): native KEX bits of Player+0 -> wire ButtonFlags + axes; the client's own pose goes along.
-            const auto b=g.buttons;
-            s.moveRight=((b>>7)&1u?1.0f:0.0f)-((b>>6)&1u?1.0f:0.0f);
             {const int w=read<int>(primary(),0x88);s.selectedWeapon=w>=0&&w<8?static_cast<std::uint8_t>(w):0xff;}
-            s.buttons=((b&(1u<<0))?pse::BUTTON_ATTACK:0u)|((b&(1u<<1))?pse::BUTTON_JUMP:0u)|((b&(1u<<10))?pse::BUTTON_USE:0u)|
-                      ((b&(1u<<8))?pse::BUTTON_WEAPON_NEXT:0u)|((b&(1u<<9))?pse::BUTTON_WEAPON_PREV:0u);
-            // A one-tick impulse (E) must survive the 60 Hz latest-sample cadence: hold it for a few samples.
-            if(b&(1u<<10)) useHold=6;
-            if(useHold) { s.buttons|=pse::BUTTON_USE;--useHold; }
+            if(sendInputs) {
+                // Full input (v1.14): native KEX bits of Player+0 -> wire ButtonFlags + axes.
+                const auto b=g.buttons;
+                s.moveRight=((b>>7)&1u?1.0f:0.0f)-((b>>6)&1u?1.0f:0.0f);
+                s.buttons=((b&(1u<<0))?pse::BUTTON_ATTACK:0u)|((b&(1u<<1))?pse::BUTTON_JUMP:0u)|((b&(1u<<10))?pse::BUTTON_USE:0u)|
+                          ((b&(1u<<8))?pse::BUTTON_WEAPON_NEXT:0u)|((b&(1u<<9))?pse::BUTTON_WEAPON_PREV:0u);
+                // A one-tick impulse (E) must survive the 60 Hz latest-sample cadence: hold it for a few samples.
+                if(b&(1u<<10)) useHold=6;
+                if(useHold) { s.buttons|=pse::BUTTON_USE;--useHold; }
+            } else {
+                useHold=0;
+            }
             if(g.sector>=0 && g.sector<=32767 && std::isfinite(g.yaw) && std::isfinite(g.pitch) && std::isfinite(g.px) && std::isfinite(g.py) && std::isfinite(g.pz)) {
                 s.yaw=g.yaw;s.pitch=g.pitch;s.posX=g.px;s.posY=g.py;s.posZ=g.pz;s.sector=static_cast<std::int16_t>(g.sector);
             }
+        } else {
+            useHold=0;
         }
         const bool queued=pse::isSuccess(bridge.pushOutbound(pse::BridgeMessage{s}));
-        log("client_input_sampled","\"slot\":%u,\"generation\":%u,\"sample_ordinal\":%llu,\"tick\":%llu,\"sampled_ns\":%llu,\"valid\":%s,\"kex_buttons\":%u,\"held_forward\":%u,\"held_back\":%u,\"forward\":%.1f,\"right\":%.1f,\"wire_buttons\":%u,\"yaw\":%.4f,\"pitch\":%.4f,\"pose\":[%.1f,%.1f,%.1f],\"sector\":%d,\"bridge_queued\":%s",slot,gen,s.sampleOrdinal,g.ticks,s.sampledSteadyNs,s.valid?"true":"false",g.buttons,g.forwardHeld,g.backHeld,s.moveForward,s.moveRight,s.buttons,s.yaw,s.pitch,s.posX,s.posY,s.posZ,static_cast<int>(s.sector),queued?"true":"false");
+        log("client_input_sampled","\"slot\":%u,\"generation\":%u,\"sample_ordinal\":%llu,\"tick\":%llu,\"sampled_ns\":%llu,\"valid\":%s,\"inputs_valid\":%s,\"kex_buttons\":%u,\"held_forward\":%u,\"held_back\":%u,\"forward\":%.1f,\"right\":%.1f,\"wire_buttons\":%u,\"yaw\":%.4f,\"pitch\":%.4f,\"pose\":[%.1f,%.1f,%.1f],\"sector\":%d,\"bridge_queued\":%s",slot,gen,s.sampleOrdinal,g.ticks,s.sampledSteadyNs,s.valid?"true":"false",sendInputs?"true":"false",g.buttons,g.forwardHeld,g.backHeld,s.moveForward,s.moveRight,s.buttons,s.yaw,s.pitch,s.posX,s.posY,s.posZ,static_cast<int>(s.sector),queued?"true":"false");
     }
     void stop(const char* reason) {
         if(!started || stopped) return;
-        bridge.assertSimulationThread();sample(false);stopped=true;
+        bridge.assertSimulationThread();sample(false,false);stopped=true;
 #ifdef PSE_FEATURE_VISUAL_PROXY
         logProxies("session_stop");if(!proxies.quiescent()) log("proxy_not_quiescent_at_stop","\"reason\":\"%s\",\"native_calls_after\":\"none_permitted\"",reason);
 #endif
@@ -1011,7 +1051,9 @@ void __fastcall hookTick(void* self) {
                 const std::uint64_t why=(g.sampled?1u:0u)|(g.localThisTick==1?2u:0u)|(gameplay()?4u:0u)|(g.failed?8u:0u)|(pse::ui::shared().capture.load()?16u:0u)|(foregroundPid==GetCurrentProcessId()?32u:0u);
                 if(why!=lastWhy) { lastWhy=why;log("client_input_gate","\"tick\":%llu,\"sampled\":%u,\"local_once\":%u,\"gameplay\":%u,\"failed\":%u,\"ui_capture\":%u,\"foreground\":%u",g.ticks,(why&1)!=0,(why&2)!=0,(why&4)!=0,(why&8)!=0,(why&16)!=0,(why&32)!=0); }
             }
-            g.session->sample(g.sampled && g.localThisTick==1 && gameplay() && !g.failed && !pse::ui::shared().capture.load() && foregroundPid==GetCurrentProcessId());
+            const bool poseValid=g.sampled && g.localThisTick==1 && gameplay() && !g.failed;
+            const bool inputValid=poseValid && !pse::ui::shared().capture.load() && foregroundPid==GetCurrentProcessId();
+            g.session->sample(poseValid,inputValid);
 #ifdef PSE_FEATURE_VISUAL_PROXY
             if(seam58.attached()) g.session->phase58(seam58.worldReady(g.ticks));
 #endif

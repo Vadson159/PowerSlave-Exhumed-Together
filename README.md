@@ -1,4 +1,4 @@
-# PowerSlave Exhumed Together 1.1
+# PowerSlave Exhumed Together 1.2
 
 ![PowerSlave Exhumed Together — co-op mod](docs/images/cover.png)
 
@@ -24,8 +24,10 @@ and [Nexus Mods](https://www.nexusmods.com/powerslaveexhumed/mods/6).
 - Menus, inventory and weapon wheel keep the co-op world running.
 - Weapon icons above teammates and per-level kill counts on the Tab map.
 - Shared ankhs, team dolls and transmitters. Full health and ammo pickups placed on the map return after 15 seconds.
+- Synchronized laser traps, timed switch resets, floor plates and multi-polygon switches; converged sloped/flat sector heights.
+- Improved teammate visibility and sector placement across room-over-room geometry, slopes, water layers and moving lifts.
 
-**Version 1.1 (2026-11-21).** Crashes, enemy mismatches and desynchronization
+**Version 1.2 (2026-11-30).** Crashes, enemy mismatches and desynchronization
 may still occur. Recent automated game checks used multiple instances on one PC.
 Eight-player play over the internet has not been validated.
 
@@ -116,7 +118,7 @@ Current code: `experiments/pse_together`, one `pse_together.dll`, host/client co
 in `src/native`, one protocol in `src/net/include/net_protocol.h`. Older
 experiments and numbered reports are development archives.
 
-Release verification: Release targets build; CTest **18/19**. The legacy
+Release verification: Release targets build; CTest **19/20**. The legacy
 `p24_loader_contract` needs an archived frozen P1 DLL outside source control
 and fails when it is absent. [CHANGELOG.md](CHANGELOG.md) records gameplay fixes
 and the scope of prior checks.

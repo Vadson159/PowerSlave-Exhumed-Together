@@ -11,6 +11,7 @@
 //
 // Всё выполняется только на Sim-потоке игры (поток, который крутит StateTick). Указатели по сети не ходят.
 #pragma once
+#include <cmath>
 #include <cstdint>
 
 namespace pse::world {
@@ -152,18 +153,50 @@ void resetWorld();                         // новый мир (смена ка
 // UseWallSwitch с нулевой точкой: все полигоны грани с текстурой «выключен»), а SendRemoteTrigger на это время подавлен — двери/лифты рычага
 // приходят своими событиями. Нажавший клиент уже нажал его у себя: у него совпадений нет, ничего не меняется.
 constexpr std::uint16_t EvSwitch = 11;     // host -> client: target=номер события карты, eventValue=номер грани
-bool popSwitch(int& face, int& event);     // хост: рычаг, нажатый здесь (не повтором) с прошлого вызова
+constexpr std::uint16_t EvSwitchReset = 20; // host -> client: eventValue=tag (ResetWallSwitchFromTag: timed laser/door/pad switch back to OFF)
+constexpr std::uint16_t EvLaser = 21;      // host -> client: eventValue=mapActorId, target=packLaser(active, timer)
+constexpr std::uint8_t ReqSwitch = 0x1d;   // client -> host: target=face, generation=event (client pressed a wall switch)
+struct Laser { std::int16_t id{}; bool active{}; float timer{}; };
+inline std::uint32_t packLaser(bool active, float timer) {
+    const float clamped = (timer > 0.0f && timer < 6553.5f) ? timer : (timer >= 6553.5f ? 6553.5f : 0.0f);
+    const auto tenths = static_cast<std::uint32_t>(clamped * 10.0f + 0.5f);
+    return (active ? 1u : 0u) | ((tenths > 65535u ? 65535u : tenths) << 1);
+}
+inline void unpackLaser(std::uint32_t value, bool& active, float& timer) {
+    active = (value & 1u) != 0;
+    timer = static_cast<float>((value >> 1) & 0xffffu) * 0.1f;
+}
+struct SwitchOp { bool reset{}; int face{-1}; int evOrTag{-1}; };
+bool popSwitch(int& face, int& event);     // клиент: рычаг, нажатый здесь (не повтором) с прошлого вызова
 bool applySwitch(int face, int event);     // клиент: поставить рычагу текстуру «нажат»
+bool applySwitchHost(int face, int event); // хост: нажать рычаг по запросу клиента (ReqSwitch), идемпотентно через UseWallSwitch
+bool popSwitchOp(SwitchOp& out);           // хост: рычаги и ResetWallSwitchFromTag(tag) в точном хронологическом порядке движка
+bool applySwitchReset(int tag);            // клиент: повторить ResetWallSwitchFromTag(tag)
+int switchEventTag(int event);             // tag события карты (ev+4), или -1
+bool popLaser(Laser& out);                 // хост: лазерная ловушка (kexSlaveLaserBeam), сменившая состояние с прошлого тика
+int collectLasers(Laser* out, int max);    // хост: все лазерные ловушки карты (для поздно вошедшего)
+bool applyLaser(int id, bool active, float timer, bool reliable = true); // клиент: синхронизировать состояние и таймер лазера
+void debugSwitch();                        // тест: PSE_DEBUG_SWITCH[_CLIENT]="[face,]event" + _FILE — нажать рычаг нативно через хук
 // Плавающие платформы (kexSlaveMoverFloatingPlatform) идут по счётчику тиков с загрузки карты — у каждой машины свой, платформы были в разной фазе.
 // Падающие площадки (kexSlaveMoverDropPad) падают, когда на них стоит СВОЙ игрок (Puppet), другой игрок — прокси, и у получателя площадка не падала.
-// Хост рассылает каждые 15 тиков счётчик каждой платформы и состояние каждой площадки (снимок мира, тип 4), клиент подгоняет: счётчик при
+// Хост рассылает каждые 15 тиков счётчик каждой платформы, состояние каждой площадки и состояние каждого лазера (снимок мира, тип 4), клиент подгоняет: счётчик при
 // расхождении больше 6 тиков (двигает платформу сам движок), площадку запускает или поднимает тем же кодом, что движок (поздно вошедший тоже).
-struct Platform { std::int16_t sector{}; std::uint8_t kind{}; std::uint32_t value{}; }; // kind 1 = платформа (value = тик), 2 = площадка (value = состояние)
+struct Platform { std::int16_t sector{}; std::uint8_t kind{}; std::uint32_t value{}; }; // kind 1 = платформа (value = тик), 2 = площадка (value = состояние), 3 = лазер (sector = mapActorId, value = packLaser), 4 = пол type 23/25 (value = состояние kexSlaveMoverFloor +0xdc)
 int collectPlatforms(Platform* out, int max);       // хост
 // Переделка, этап 4: высоты секторов хоста (пол/потолок). Хост: каждый сектор, который в этом мире хоть раз двигался (moving = только те, что
 // двигаются сейчас); клиент доводит свой сектор до высот хоста родным сдвигом плоскости, если его собственный механизм в секторе не работал
 // последние 1,5 с (локальную анимацию двери/лифта, запущенную тем же действием, не перебивает).
 struct SectorState { std::int16_t sector{}; float floor{}, ceiling{}; };
+// Convert a target KEX plane distance `targetD` (plane +0x18, inward normal Z `nz` at plane +0x14) into the vertical
+// vertex shift deltaZ passed to MovePlane (0x1401ce510): d_new = d_old - nz * deltaZ => deltaZ = -(targetD - curD) / nz.
+// Flat floor (nz = +1): deltaZ = curD - targetD. Flat ceiling (nz = -1): deltaZ = targetD - curD.
+inline float planeMoveDelta(float curD, float targetD, float nz) {
+    if (!std::isfinite(curD) || !std::isfinite(targetD) || !std::isfinite(nz) || std::fabs(nz) < 0.1f) return 0.0f;
+    const float diff = targetD - curD;
+    if (std::fabs(diff) <= 0.5f) return 0.0f;
+    const float dz = -diff / nz;
+    return (std::isfinite(dz) && std::fabs(dz) <= 16384.0f) ? dz : 0.0f;
+}
 int collectSectors(SectorState* out, int max, bool movingOnly); // хост
 void applySectors(const SectorState* in, int count);            // клиент
 void applyPlatforms(const Platform* in, int count); // клиент

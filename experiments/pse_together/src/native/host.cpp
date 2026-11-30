@@ -292,19 +292,29 @@ void proxyPhase() {
     using namespace pse::proxy;
     for(unsigned slot=1;slot<=MaxRemote;++slot) if(proxyGeneration[slot] && !(g.network && g.network->wantsPlayer(slot))) { if(auto* p=proxies->proxy(static_cast<std::uint8_t>(slot))) p->onDisconnect(); }
     const auto ready=proxySeam.worldReady(g.ticks);
+    if(ready&pse::seam::AdapterRequestsRemove) {
+        const auto asked=pse::native_proxy::removeRequestMask();
+        proxies->forEach([&](VisualProxyStateMachine& p) {
+            const auto s=p.targetSlot();
+            if(s<8 && ((asked&(1u<<s)) || !asked) && p.state()==VisualProxyState::ACTIVE) p.requestRemove();
+        });
+    }
     const bool step=gameplay() && g.localThisTick==1 && !g.failed && (ready&pse::seam::LocalTicked) && (ready&pse::seam::AdapterHealthy);
     const TickContext ctx{step,(ready&pse::seam::StableWorld)!=0};
     if(step!=proxySafe) { proxySafe=step;log("proxy_safe_phase","\"safe\":%s,\"ready_flags\":%d,\"tick\":%llu",step?"true":"false",ready,g.ticks); }
     proxies->forEach([&](VisualProxyStateMachine& p) {
-        // A client's proxy that faulted on its own (quarantine) is replaced with the next snapshot (see proxyRoute), not left invisible.
-        if(p.state()==VisualProxyState::QUARANTINED && !p.teardownBarrier() && p.targetSlot()<8 && !proxyRebuild[p.targetSlot()]) {
-            proxyRebuild[p.targetSlot()]=true;log("proxy_quarantine_rebuild","\"slot\":%u",p.targetSlot());
-        }
         const auto before=p.state();
         const auto a=p.tick(&proxySeam,ctx);
-        if(a==TickAction::None || (a==TickAction::NotSafe && ++proxyNotSafeLogged%600!=1) || (a==TickAction::SpawnDeferred && ++proxyDeferredLogged%120!=1)) return;
-        log("proxy_tick_action","\"slot\":%u,\"action\":\"%s\",\"state_before\":\"%s\",\"state_after\":\"%s\",\"quarantine\":\"%s\",\"handle\":%llu,\"tick\":%llu",
-            p.targetSlot(),toString(a),toString(before),toString(p.state()),toString(p.quarantineReason()),p.handle() ? p.handle() : p.orphanedHandle(),g.ticks);
+        if(a!=TickAction::None && (a!=TickAction::NotSafe || ++proxyNotSafeLogged%600==1) && (a!=TickAction::SpawnDeferred || ++proxyDeferredLogged%120==1))
+            log("proxy_tick_action","\"slot\":%u,\"action\":\"%s\",\"state_before\":\"%s\",\"state_after\":\"%s\",\"quarantine\":\"%s\",\"handle\":%llu,\"tick\":%llu",
+                p.targetSlot(),toString(a),toString(before),toString(p.state()),toString(p.quarantineReason()),p.handle() ? p.handle() : p.orphanedHandle(),g.ticks);
+        // A client's proxy that faulted (quarantine) or retired cleanly (ABSENT with used spawn budget or a latched disconnect/remove flag)
+        // while its player is still connected is replaced with the next snapshot (see proxyRoute), not left invisible.
+        const auto s=p.targetSlot();
+        if(s>=1 && s<=MaxRemote && !p.teardownBarrier() && !p.shutdownLatched() && !proxyRebuild[s] && g.network && g.network->wantsPlayer(s)) {
+            if(p.state()==VisualProxyState::QUARANTINED) { proxyRebuild[s]=true;log("proxy_quarantine_rebuild","\"slot\":%u",s); }
+            else if(p.state()==VisualProxyState::ABSENT && (p.spawnCalls()>0 || p.disconnected() || p.removeRequested())) { proxyRebuild[s]=true;log("proxy_retired_rebuild","\"slot\":%u",s); }
+        }
     });
 }
 void proxyTickEnter() { if(proxyInstalled && !proxyExited && proxySeam.attached()) proxySeam.tickEnter(g.ticks); }
@@ -478,10 +488,14 @@ void markCheckpoint16(unsigned slot,int id);
 void applyWorldRequests() {
     namespace w=pse::world;
     if(!g.network || !w::isActive()) return;
-    w::debugItem(g.p1.actor);w::debugBreakGoto(g.p1.actor);
+    w::debugItem(g.p1.actor);w::debugBreakGoto(g.p1.actor);w::debugSwitch();
     while(!worldRequests.empty()) {
         const auto r=worldRequests.front();worldRequests.pop_front();
-        if(r.interactionType==w::ReqMover) w::applyMover(w::moverFromWire(r.targetGeneration,r.targetEntityId));
+        if(r.interactionType==w::ReqMover) {
+            const auto m=w::moverFromWire(r.targetGeneration,r.targetEntityId);
+            if(w::applyMover(m)) g.network->publishWorldEvent(w::EvMover,r.slotId,static_cast<std::uint32_t>(m.sector),static_cast<std::int32_t>(w::moverToWire(m)));
+        }
+        else if(r.interactionType==w::ReqSwitch) w::applySwitchHost(static_cast<int>(r.targetEntityId),static_cast<int>(r.targetGeneration));
         else if(r.interactionType==w::ReqAchievement) w::applyAchievement(r.targetEntityId); // the client earned it: the host's Steam account gets it too
         else if(r.interactionType==w::ReqBreak) { if(w::applyBreak(static_cast<int>(r.targetEntityId))) { breaksDone.push_back(static_cast<int>(r.targetEntityId));g.network->publishWorldEvent(w::EvBreak,0,0,static_cast<std::int32_t>(r.targetEntityId)); } }
         else if(r.interactionType==w::ReqMap) followClientExit(r.targetEntityId,r.targetGeneration);
@@ -568,14 +582,21 @@ void worldSyncHost() {
     w::setActive(on);
     if(!on) {
         worldRequests.clear();sharedKeysGen=0;sharedKeysSent=0;worldOnTicks=0;goneSentSerial=0;
-        if(gameplay() && !g.failed && g.ticks%10==0) { Byte* n=read<Byte*>(primary(),0xd8);w::debugBreakGoto(n?read<Byte*>(n,0x28):nullptr); } // test: PSE_DEBUG_GOTO with the host alone
+        if(gameplay() && !g.failed && g.ticks%10==0) { Byte* n=read<Byte*>(primary(),0xd8);w::debugBreakGoto(n?read<Byte*>(n,0x28):nullptr);w::debugSwitch(); } // test: PSE_DEBUG_GOTO / PSE_DEBUG_SWITCH with the host alone
         // Alone in the level (no client ready yet): still note the map enemies that vanish and the spheres taken, for whoever joins later.
         if(gameplay() && !g.failed && !g.shutdown && !g.worldExit && live(g.p1,primary())) {
             w::prepareHud();
-            if(g.ticks%3==0) { static w::Enemy scratch[512];w::collectEnemies(scratch,512); }
+            if(g.ticks%3==0) { static w::Enemy scratch[512];w::collectEnemies(scratch,512);static w::SectorState secScratch[160];w::collectSectors(secScratch,160,true); }
             for(int id;(id=w::popEnemyGone())>=0;) enemiesGone.push_back(id);
             for(int id;(id=w::popPickup())>=0;) pickupsTaken.push_back(id);
-            for(int f,e;w::popSwitch(f,e);) switchesPressed.push_back({f,e});
+            for(w::SwitchOp op;w::popSwitchOp(op);) {
+                if(!op.reset) {
+                    const std::pair<int,int> sw{op.face,op.evOrTag};
+                    if(std::find(switchesPressed.begin(),switchesPressed.end(),sw)==switchesPressed.end()) switchesPressed.push_back(sw);
+                } else {
+                    switchesPressed.erase(std::remove_if(switchesPressed.begin(),switchesPressed.end(),[&](const auto& sw){return w::switchEventTag(sw.second)==op.evOrTag;}),switchesPressed.end());
+                }
+            }
             for(int id;(id=w::popBreak())>=0;) breaksDone.push_back(id);
         }
         return;
@@ -591,7 +612,18 @@ void worldSyncHost() {
     // (it loaded the map with every enemy and sphere still in place).
     for(int id;(id=w::popEnemyGone())>=0;) { enemiesGone.push_back(id);g.network->publishWorldEvent(w::EvEnemyGone,0,0,id); }
     for(int id;(id=w::popPickup())>=0;) { pickupsTaken.push_back(id);g.network->publishWorldEvent(w::EvPickup,0,0,id); }
-    for(int f,e;w::popSwitch(f,e);) { switchesPressed.push_back({f,e});g.network->publishWorldEvent(w::EvSwitch,0,static_cast<std::uint32_t>(e),f); } // a switch pressed here: its texture for everyone
+    for(w::SwitchOp op;w::popSwitchOp(op);) {
+        if(!op.reset) {
+            const std::pair<int,int> sw{op.face,op.evOrTag};
+            if(std::find(switchesPressed.begin(),switchesPressed.end(),sw)==switchesPressed.end()) switchesPressed.push_back(sw);
+            g.network->publishWorldEvent(w::EvSwitch,0,static_cast<std::uint32_t>(op.evOrTag),op.face); // a switch pressed here: its texture for everyone
+        } else {
+            switchesPressed.erase(std::remove_if(switchesPressed.begin(),switchesPressed.end(),[&](const auto& sw){return w::switchEventTag(sw.second)==op.evOrTag;}),switchesPressed.end());
+            g.network->publishWorldEvent(w::EvSwitchReset,0,0,op.evOrTag); // timed switch back to OFF (laser/door/pad reset)
+        }
+    }
+    for(w::Laser l;w::popLaser(l);) g.network->publishWorldEvent(w::EvLaser,0,w::packLaser(l.active,l.timer),l.id);
+    for(w::Mover m;w::popMover(m);) g.network->publishWorldEvent(w::EvMover,0,static_cast<std::uint32_t>(m.sector),static_cast<std::int32_t>(w::moverToWire(m)));
     if(g.network->joinSerial()!=goneSentSerial) {
         goneSentSerial=g.network->joinSerial();
         // Broken things first and as a break (their death does the work: a blown-up wall opens the passage); a broken actor is gone at the
@@ -600,6 +632,11 @@ void worldSyncHost() {
         for(const int id:enemiesGone) if(std::find(breaksDone.begin(),breaksDone.end(),id)==breaksDone.end()) g.network->publishWorldEvent(w::EvEnemyGone,0,0,id);
         for(const int id:pickupsTaken) g.network->publishWorldEvent(w::EvPickup,0,0,id);
         for(const auto& [f,e]:switchesPressed) g.network->publishWorldEvent(w::EvSwitch,0,static_cast<std::uint32_t>(e),f);
+        {
+            w::Laser ls[128];
+            const int lc=w::collectLasers(ls,128);
+            for(int i=0;i<lc;++i) g.network->publishWorldEvent(w::EvLaser,0,w::packLaser(ls[i].active,ls[i].timer),ls[i].id);
+        }
         // team items taken before: removed at the late joiner too, and its player has them (replay: no pickup message)
         for(const auto& t:teamTaken) g.network->publishWorldEvent(w::EvTeamItem,0,static_cast<std::uint32_t>(t.kind)|(static_cast<std::uint32_t>(t.bit)<<8)|(1u<<16),t.id);
         for(unsigned s=0;s<=MaxRemote;++s) if(!s || R(s).exists) publishKills(s); // the kill table of this level
@@ -678,8 +715,8 @@ void worldSyncHost() {
                 } else sendCount=n;
             }
             std::vector<pse::EntitySnapshot> out;out.reserve(static_cast<std::size_t>(n)+static_cast<std::size_t>(pc)+static_cast<std::size_t>(dn));
-            static w::Platform platforms[128];
-            const int pn=platformTick ? w::collectPlatforms(platforms,128) : 0;
+            static w::Platform platforms[160];
+            const int pn=platformTick ? w::collectPlatforms(platforms,160) : 0;
             static w::SectorState sectors[160];   // stage 4: sector heights - every sector that ever moved at 4 Hz, the moving ones at 20 Hz
             const int sn=enemyTick ? w::collectSectors(sectors,160,!platformTick) : 0;
             for(int i=0;i<sn;++i) {
@@ -713,8 +750,6 @@ void worldSyncHost() {
             g.network->publishWorldSnapshot(std::move(out));
         }
     }
-    w::Mover m;
-    while(w::popMover(m)) g.network->publishWorldEvent(w::EvMover,m.cls,static_cast<std::uint32_t>(m.sector),static_cast<std::int32_t>(w::moverToWire(m)));
     if(worldOnTicks==240) w::census("host_world_live");
     if(worldOnTicks==200) w::debugTeleport(g.p1.actor);
     w::debugGoWeapon(g.p1.actor,worldOnTicks);
@@ -1213,6 +1248,9 @@ bool spawnAnchorClear(bool quiet=false) {
         while(node && read<Byte*>(node,8)) {
             if(++walked>4096 || read<Byte*>(node)!=previous || read<Byte*>(previous,8)!=node) return false;
             auto* actor=read<Byte*>(node,0x28);if(!actor || read<Byte*>(actor,0x10)!=node) return false;
+            // Passive visual proxy Actor1007 has an expanded +-112 frustum-culling AABB (non-solid cosmetic sprite);
+            // its remote player's real solid Puppet is already checked in this sector walk.
+            if(pse::native_proxy::isProxyActor(actor)) { previous=node;node=read<Byte*>(node,8);continue; }
             const pse::placement::Box other{read<pse::bounded::Vec3>(actor,0x18),read<pse::bounded::Vec3>(actor,0xec),read<pse::bounded::Vec3>(actor,0xf8)};
             if(!pse::placement::separate(g.anchor,other)) {
                 if(!quiet && g.ticks%120==0)log("p4_anchor_occupied","\"sector\":%zu,\"actor\":\"%p\",\"position\":[%.9g,%.9g,%.9g],\"bounds_min\":[%.9g,%.9g,%.9g],\"bounds_max\":[%.9g,%.9g,%.9g],\"flags\":%u",i,actor,other.position[0],other.position[1],other.position[2],other.lo[0],other.lo[1],other.lo[2],other.hi[0],other.hi[1],other.hi[2],read<unsigned>(actor,0x16c));

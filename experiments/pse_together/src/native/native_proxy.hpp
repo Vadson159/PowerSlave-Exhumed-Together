@@ -19,6 +19,7 @@ bool rearm(); // fresh incarnation of ALL proxies after a world transition or fu
 // in the same world. Other proxies, the local-player baseline and the sector geometry are untouched. Sim thread.
 bool rearmSlot(unsigned slot);
 unsigned char* actorOf(unsigned slot); // the live proxy actor of that remote slot (nullptr: none / faulted)
+bool isProxyActor(const void* candidate); // true if candidate matches any active/pending passive proxy actor (sim thread; never dereferences)
 // Per-slot status for the host/client driver, simulation thread only (0 elsewhere). Bit K = slot K.
 std::uint32_t removeRequestMask(); // proxies that asked for a controlled Remove (worldReady's AdapterRequestsRemove is "any")
 std::uint32_t faultedMask();       // proxies stopped by their own fault; a shared fault sets every bit

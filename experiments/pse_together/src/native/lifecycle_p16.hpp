@@ -99,7 +99,8 @@ template<class Scope>bool revive(Byte* base,DWORD tid,Graph old,const Start& sta
     if(get<void*>(get<void*>(old.actor),0x30)!=base+0x1a02b0||get<void*>(get<void*>(base+0x5a10a0),0x18)!=base+0x1d4780)return false;
     r={};r.old=old;r.story=story(old.player);r.start=start;
     for(unsigned i=0;i<8;++i){r.owned[i]=get<Byte>(old.player,0xcc+i)?1:0;r.ammo[i]=get<std::uint16_t>(old.player,0xbc+2*i);}
-    r.owned[0]=1; // the machete is never lostr.epoch=epoch;r.generation=generation;r.probe=probe;
+    r.owned[0]=1; // the machete is never lost
+    r.epoch=epoch;r.generation=generation;r.probe=probe;
     using NativeUnary16=void(__fastcall*)(void*);using NativeGive16=Byte(__fastcall*)(void*,int,Byte);
     using NativeSpawn16=void*(__fastcall*)(void*,int,const Point*,float,int);using NativeReady16=void(__fastcall*)(void*,int);
     using NativeScalars16=void(__fastcall*)(void*,void*);using NativeKeys16=std::uint16_t*(__fastcall*)(void*);

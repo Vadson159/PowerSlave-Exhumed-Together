@@ -652,6 +652,13 @@ void tick(bool ready,std::uint32_t epoch,std::uint8_t local,std::uint32_t genera
             c->log("upnp_state","\"state\":%d,\"external\":\"%s\",\"message\":\"%s\"",st,ext.c_str(),m.c_str());
         }
     } else {
+        static const bool autoJoin=[]{char v[4]{};return GetEnvironmentVariableA("PSE_DEBUG_AUTO_JOIN",v,sizeof(v))>0 && v[0]=='1';}();
+        if(autoJoin && !c->autoLobby && ui::shared().interfaceEnabled.load() && !ui::shared().requested.load() && !ui::shared().stopping.load()) {
+            std::lock_guard lock(c->uiMutex);c->autoLobby=true;
+            if(directAddress(c->form) && ui::shared().submit(c->form)) {
+                ++c->submitted;c->log("p23_debug_auto_join","\"address\":\"%s\",\"port\":\"%s\"",c->form.address.c_str(),c->form.portText.c_str());
+            }
+        }
         const bool waiting=ui::shared().requested.load() && !ui::shared().ready.load() && *reinterpret_cast<const int*>(c->base+0xaf33a0+0x24)!=1;
         if(!waiting)c->connectSince=0; else if(!c->connectSince) {c->connectSince=ui::nowMs();c->log("client_connect_target","\"address\":\"%s\",\"port\":\"%s\"",c->form.address.c_str(),c->form.portText.c_str());}
         if(lobbyTicks%20!=0)return;

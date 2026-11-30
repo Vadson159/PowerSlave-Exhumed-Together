@@ -66,16 +66,16 @@ struct Instance {
     bounded::Lifetime life;
     bool faulted{},removeRequest{},controllerStopped{};
     unsigned spawnCalls{},removeCalls{},revision{},actorTicks{},liveSteps{},postSteps{},waterSwitches{};
-    std::uint64_t removeStep{},handle{},applied{},unchanged{},refused{};
+    std::uint64_t removeStep{},handle{},applied{},unchanged{},refused{},faultTick{};
     std::uint64_t serial{}; // handle counter; survives rearm so a stale handle can never match a new incarnation
-    Vec3 expected{};float expectedYaw{},floor{},ceiling{};
+    Vec3 expected{},expectedBody{},plannedBody{};float expectedYaw{},floor{},ceiling{};
     ProxyCommand command{};
 #ifdef PSE_FEATURE_P8
     pse::player_art::Animation art;
     float artScale{1.5f};
 #endif
 #ifdef PSE_FEATURE_P4
-    int expectedSector{259},plannedSector{259};bool relocate{};pse::presentation::Buffer buffer;
+    int expectedSector{259},plannedSector{259};bool relocate{},refreshHeights{};pse::presentation::Buffer buffer;
 #endif
 };
 struct State {
@@ -217,13 +217,13 @@ float height(profile::Index i,const Vec3& p) {
     return reinterpret_cast<Query>(at(i))(p.data(),sector(index),1);
 }
 #ifdef PSE_FEATURE_P4
-bool point(const Vec3& p,int index=259) {
+bool point(const Vec3& p,int index=259,float radius=0.0f) {
 #else
-bool point(const Vec3& p) {
+bool point(const Vec3& p,float radius=0.0f) {
     constexpr int index=259;
 #endif
     using Query=std::uint8_t(__fastcall*)(void*,const float*,float);
-    return reinterpret_cast<Query>(at(profile::point_in_sector))(sector(index),p.data(),0)==1;
+    return reinterpret_cast<Query>(at(profile::point_in_sector))(sector(index),p.data(),radius)==1;
 }
 bool unique(const Vec3& p) {
     unsigned hits=0;int own=-1;
@@ -247,6 +247,13 @@ bool interpolation(Byte* a) {
         bounded::finite(read<Vec3>(a,0x60)) && bounded::finite(read<Vec3>(a,0x6c)) &&
         bounded::finite(read<Vec3>(a,0x88)) && bounded::finite(read<Vec3>(a,0x94));
 }
+// Frustum-culling AABB of the passive proxy around its +88 visual sprite anchor (AddSectorVisSprites 0x1401e9a20).
+// Stock Actor1007 (Obj_Ramses_Body_Rest) spawns with {-12,-12,-24}..{12,12,24}, which sat at [z+64..z+112] and culled
+// the entire player whenever the viewer looked slightly down or near a screen edge. Measured John world extents at
+// JohnScale=1.5 reach X in [-94.5, +105.0] (walk/death poses) and Z in [-88.5, +112.5] (feet to weapon icon).
+// The proxy has no solid/moveable/shootable/touchable flags, so bounds (+0xec..+0x100) are used only by frustum culling.
+constexpr Vec3 StockBoundsMin{-12.0f,-12.0f,-24.0f}, StockBoundsMax{12.0f,12.0f,24.0f};
+constexpr Vec3 ProxyBoundsMin{-112.0f,-112.0f,-96.0f}, ProxyBoundsMax{112.0f,112.0f,120.0f};
 // Actor flags of the proxy (type 1007): 0x40 = fullbright (the 2022 EXE numbers actor flags one bit lower than the 2015 source: 0x2 solid,
 // 0x20 shootable, 0x40 fullbright, 0x80 moveable, 0x100 touchable, 0x400 in water, 0x2000 hidden). Under water the proxy is lit and in water
 // instead (see water()); nothing else may ever appear.
@@ -268,12 +275,12 @@ void actorIdentity(const Instance& I,Byte* a,Byte* expectedNode,bool strict) {
 #else
         1.5f &&
 #endif
-        !read<Byte*>(a,0x28) && !read<Byte*>(a,0x148) && read<Vec3>(a,0xec)==Vec3{-12,-12,-24} &&
-        read<Vec3>(a,0xf8)==Vec3{12,12,24},"ACTOR_PASSIVE_PROPERTIES");
+        !read<Byte*>(a,0x28) && !read<Byte*>(a,0x148) && read<Vec3>(a,0xec)==ProxyBoundsMin &&
+        read<Vec3>(a,0xf8)==ProxyBoundsMax,"ACTOR_PASSIVE_PROPERTIES");
 }
 #ifdef PSE_FEATURE_P4
-const char* target(Instance& I,const Vec3& p,bool withActor) {
-    if(!bounded::finite(p)||!g.area) return "P4_TARGET_UNATTESTED";
+const char* target(Instance& I,const Vec3& feet,bool withActor) {
+    if(!bounded::finite(feet)||!g.area) return "P4_TARGET_UNATTESTED";
     // Refresh numeric geometry: doors/movers must not leave a stale plane proof. All proxies of one simulation tick share
     // one refresh (the engine tick that moves doors is over when the proxy phase runs).
     if(!g.geometryFresh || g.geometryTick!=g.tickSerial) {
@@ -283,34 +290,52 @@ const char* target(Instance& I,const Vec3& p,bool withActor) {
         g.geometryFresh=true;g.geometryTick=g.tickSerial;
         if(g.geometryRefreshes<=3 || g.geometryRefreshes%60==0)emit("p4_geometry_refresh","\"sectors\":%zu,\"refreshes\":%llu,\"duration_ns\":%llu,\"max_ns\":%llu,\"capacity_reused\":true",g.sectors.size(),g.geometryRefreshes,duration,g.geometryMaxNs);
     }
-    int found=-1;unsigned hits=0;
-    for(std::size_t i=0;i<g.sectors.size();++i) if(bounded::inside(g.sectors[i].planes,p)) { found=static_cast<int>(i);++hits; }
-    // Before the first spawn there is no current sector: a point on a shared boundary is retried on a later sample.
     const bool haveCurrent=I.life.actor!=0 && static_cast<std::size_t>(currentSector(I))<g.sectors.size();
-    if(!hits || (hits>1 && !(haveCurrent && bounded::inside(g.sectors[static_cast<std::size_t>(currentSector(I))].planes,p)))) return "P4_SECTOR_AMBIGUOUS";
-    if(hits>1) found=currentSector(I); // Retain exact boundary membership until the center crosses.
-    if(!point(p,found)) return "P4_NATIVE_POINT_FALSE";
+    // Query sector membership at the player's actual body position (feet + small lift), NOT at the +88 visual sprite anchor:
+    // under low ceilings, jumps, water surfaces or room-over-room geometry, z+88 rose above the ceiling into void (freezing
+    // the proxy behind) or into the upper sector (wrong sector stencil / water pass -> completely invisible).
+    Vec3 bodyProbe=feet;
+    const int curSec=haveCurrent ? currentSector(I) : -1;
+    const int found=bounded::selectBodySector(
+        g.sectors.size(),
+        [&](std::size_t i) -> std::span<const Plane> { return g.sectors[i].planes; },
+        feet,
+        curSec,
+        bodyProbe,
+        [&](int candidate) noexcept {
+            if(curSec<0) return false;
+            for(const auto& f:g.sectors[static_cast<std::size_t>(curSec)].portal.faces)
+                if(f.portal && f.adjoin==candidate) return true;
+            return false;
+        });
+    if(found<0) return "P4_SECTOR_AMBIGUOUS";
+    if(!point(bodyProbe,found,0.0f) && !point(bodyProbe,found,16.0f)) return "P4_NATIVE_POINT_FALSE";
     const auto& dst=g.sectors[static_cast<std::size_t>(found)];
-    I.relocate=false;
+    I.relocate=false;I.refreshHeights=false;
     if(withActor) {
         const auto& src=g.sectors[static_cast<std::size_t>(currentSector(I))];
+        // Test portal corridor at the physical body midpoint (feet + 24, matching fits()'s +-24 vertical half-extent)
+        // so normal walking across adjacent portals preserves native interpolation instead of snapping every seam.
+        const Vec3 oldCenter{I.expected[0],I.expected[1],static_cast<float>(static_cast<double>(I.expected[2])-64.0)};
+        const Vec3 newCenter{feet[0],feet[1],static_cast<float>(static_cast<double>(feet[2])+24.0)};
         if(found!=currentSector(I)) {
-            // No verified portal corridor (long jump, non-adjacent sector, coalesced snapshots): relocate with a native
-            // LinkSector + interpolant reset instead of refusing, so the proxy always follows its player's real sector.
-            if(!pse::portal::corridor(src.portal,currentSector(I),dst.portal,found,I.expected,p)) I.relocate=true;
-        } else if(!bounded::fits(dst.planes,p)) {
+            // No verified portal corridor (long jump, non-adjacent sector, water transition, coalesced snapshots): relocate with a
+            // native LinkSector + interpolant reset instead of refusing, so the proxy always follows its player's real sector.
+            if(!pse::portal::corridor(src.portal,currentSector(I),dst.portal,found,oldCenter,newCenter)) I.relocate=true;
+        } else if(!bounded::fits(dst.planes,newCenter)) {
             bool aperture=false;
             for(const auto& f:dst.portal.faces) if(f.portal && f.adjoin>=0 && static_cast<std::size_t>(f.adjoin)<g.sectors.size())
-                aperture|=pse::portal::sweptAperture(dst.portal,found,g.sectors[static_cast<std::size_t>(f.adjoin)].portal,f.adjoin,I.expected,p);
+                aperture|=pse::portal::sweptAperture(dst.portal,found,g.sectors[static_cast<std::size_t>(f.adjoin)].portal,f.adjoin,oldCenter,newCenter);
             (void)aperture; // a proxy partly inside a wall is cosmetic only; the centre stays inside the sector
         }
         auto* a=ptr(I.life.actor);
-        // Different floor/ceiling at the target: the engine's own height functions refresh the actor caches after the move.
-        if(!sameFloat(height(profile::floor_height,p,found),read<float>(a,0x11c)) ||
-           !sameFloat(height(profile::ceiling_height,p,found),read<float>(a,0x120))) I.relocate=true;
+        // Different floor/ceiling at the target (slope, stair, moving lift/door): refresh actor caches after the move
+        // without forcing a position-interpolant snap (teleport).
+        if(!sameFloat(height(profile::floor_height,bodyProbe,found),read<float>(a,0x11c)) ||
+           !sameFloat(height(profile::ceiling_height,bodyProbe,found),read<float>(a,0x120))) I.refreshHeights=true;
         if(read<unsigned>(a,0x16c)&0x80) return "PHYSICS_BIT7_SET";
-    } // spawn: the centre is inside the sector (checked above) and native point-in-sector agrees; the box may touch a wall
-    I.plannedSector=found;return nullptr;
+    }
+    I.plannedSector=found;I.plannedBody=bodyProbe;return nullptr;
 }
 #else
 const char* target(Instance& I,const Vec3& p,bool withActor) {
@@ -329,7 +354,7 @@ const char* target(Instance& I,const Vec3& p,bool withActor) {
 }
 #endif
 // One proxy's fault: only that proxy stops (its weak pointers are nulled, no native call is made for it again).
-void block(Instance& I,const char* reason) { I.faulted=true;I.controllerStopped=true;I.life.block();emit("native_proxy_fault","\"slot\":%u,\"scope\":\"slot\",\"reason\":\"%s\",\"all_weak_pointers_null\":true,\"retry\":false",I.slot,reason); }
+void block(Instance& I,const char* reason) { I.faulted=true;I.controllerStopped=true;I.faultTick=g.ticks;I.life.block();emit("native_proxy_fault","\"slot\":%u,\"scope\":\"slot\",\"reason\":\"%s\",\"all_weak_pointers_null\":true,\"retry\":false",I.slot,reason); }
 // Shared-state fault (local player graph, world stability, hooks, prefixes, unknown native outcome): every proxy stops.
 void blockAll(const char* reason) {
     g.sharedFault=true;
@@ -373,6 +398,7 @@ void animate(Instance& I) {
 #endif
 bool command(const ProxyCommand* c) { return c && c->abi==seam::Abi && c->slot<MaxSlots && std::isfinite(c->yaw) && std::abs(c->yaw)<=static_cast<float>(8*3.141592653589793); }
 Vec3 position(const ProxyCommand& c) { return {c.x,c.y,static_cast<float>(static_cast<double>(c.z)+88.0)}; }
+Vec3 body(const ProxyCommand& c) { return {c.x,c.y,c.z}; }
 // Handle = (slot+1)<<48 | serial: it names exactly one Instance and one incarnation of it. Not an address.
 constexpr unsigned HandleShift=48;
 constexpr std::uint64_t HandleSerialMask=(1ull<<HandleShift)-1;
@@ -432,15 +458,21 @@ std::int32_t spawn(const ProxyCommand* c,std::uint64_t* out) {
     if(!g.spawnPermit.load(std::memory_order_acquire)) return 2;
     if(!command(c) || !out) return 3;
     auto& I=g.inst[c->slot];
+    Byte* spawned=nullptr;
     try {
         scope();require(g.p1ThisTick && !g.sharedFault && !I.faulted && !I.controllerStopped,"SPAWN_SCOPE");
         if(I.life.spawnAttempted) return 3;
-        I.command=*c;const auto p=position(*c);if(const auto* why=target(I,p,false)) { if(++I.refused%60==1) emit("spawn_refused","\"slot\":%u,\"reason\":\"%s\",\"sequence\":%u",I.slot,why,c->sequence);return 3; }
+        I.command=*c;const auto p=position(*c);
+#ifdef PSE_FEATURE_P4
+        if(const auto* why=target(I,body(*c),false)) { if(++I.refused%60==1) emit("spawn_refused","\"slot\":%u,\"reason\":\"%s\",\"sequence\":%u",I.slot,why,c->sequence);return 3; }
+#else
+        if(const auto* why=target(I,p,false)) { if(++I.refused%60==1) emit("spawn_refused","\"slot\":%u,\"reason\":\"%s\",\"sequence\":%u",I.slot,why,c->sequence);return 3; }
+#endif
         checkLocal(local());requireShared(prefix(profile::factory) && prefix(profile::remove),"NATIVE_CALL_PREFIX");
         auto* factory=g.base+0x5a10a0;requireShared(read<Byte*>(read<Byte*>(factory),0x18)==at(profile::factory),"FACTORY_VTABLE");
         snapshot(I,"BEFORE");I.expected=p;I.expectedYaw=0;
 #ifdef PSE_FEATURE_P4
-        I.expectedSector=I.plannedSector;
+        I.expectedSector=I.plannedSector;I.expectedBody=I.plannedBody;
 #endif
         require(I.life.beginSpawn(),"SPAWN_BUDGET");++I.spawnCalls;
 #ifdef PSE_FEATURE_P4
@@ -454,16 +486,35 @@ std::int32_t spawn(const ProxyCommand* c,std::uint64_t* out) {
         using Factory=Byte*(__fastcall*)(void*,int,const float*,float,int);
         // Save the real return before any diagnostic access. Unknown/null exhausts the budget.
         Byte* a=reinterpret_cast<Factory>(at(profile::factory))(factory,1007,p.data(),0.0f,currentSector(I));
+        spawned=a;
         I.life.actor=reinterpret_cast<std::uintptr_t>(a);
         emit("factory_return","\"slot\":%u,\"returned\":\"%p\",\"pointer_saved\":true,\"spawn_calls\":%u",I.slot,a,I.spawnCalls);
-        require(a!=nullptr,"FACTORY_NULL_UNKNOWN");actorIdentity(I,a,nullptr,true);
+        require(a!=nullptr,"FACTORY_NULL_UNKNOWN");
+        // Expand the frustum-culling AABB around the +88 sprite anchor to cover the full player sprite + weapon icon.
+        require(read<Vec3>(a,0xec)==StockBoundsMin && read<Vec3>(a,0xf8)==StockBoundsMax,"ACTOR_STOCK_BOUNDS");
+        store<Vec3>(a,0xec,ProxyBoundsMin);store<Vec3>(a,0xf8,ProxyBoundsMax);
+        actorIdentity(I,a,nullptr,true);
         auto* n=read<Byte*>(a,0x10);require(I.life.acceptSpawn(reinterpret_cast<std::uintptr_t>(a),reinterpret_cast<std::uintptr_t>(n)),"SPAWN_IDENTITY_STATE");
-        require(target(I,p,true)==nullptr,"SPAWN_CACHE_WITNESS");I.handle=makeHandle(I);*out=I.handle;
+#ifdef PSE_FEATURE_P4
+        require(target(I,body(*c),true)==nullptr,"SPAWN_CACHE_WITNESS");
+#else
+        require(target(I,p,true)==nullptr,"SPAWN_CACHE_WITNESS");
+#endif
+        I.handle=makeHandle(I);*out=I.handle;
 #ifdef PSE_FEATURE_P4
         require(I.buffer.push(*c,nowNs()),"P4_INITIAL_BUFFER_SAMPLE");
 #endif
         emit("proxy_spawned","\"slot\":%u,\"handle\":%llu,\"actor\":\"%p\",\"node\":\"%p\",\"sequence\":%u,\"server_tick\":%u,\"target\":[%.9g,%.9g,%.9g],\"floor\":%.9g,\"ceiling\":%.9g,\"native_cpp\":true",I.slot,I.handle,a,n,c->sequence,c->serverTick,p[0],p[1],p[2],read<float>(a,0x11c),read<float>(a,0x120));return 1;
-    } catch(const Error& e) { const bool attempted=I.life.spawnAttempted;fail(&I,e);return attempted?0:3; }
+    } catch(const Error& e) {
+        const bool attempted=I.life.spawnAttempted;
+        // If Factory already created an Actor1007 before a post-spawn check failed, remove it natively before blocking
+        // so the aborted spawn never leaks a permanent frozen ghost actor in the level.
+        if(spawned && !e.shared && prefix(profile::remove) && read<Byte*>(spawned)==g.base+0x528608 && !read<Byte>(spawned,0x40)) {
+            reinterpret_cast<void(__fastcall*)(void*)>(at(profile::remove))(spawned);
+        }
+        fail(&I,e);
+        return attempted?0:3;
+    }
 }
 #ifdef PSE_FEATURE_P4
 std::int32_t apply(Instance& I,std::uint64_t h,const ProxyCommand* c) {
@@ -478,7 +529,11 @@ std::int32_t update(std::uint64_t h,const ProxyCommand* c) {
         const bool moved=p!=I.expected,turned=!sameFloat(yaw,I.expectedYaw);
         if(!moved && !turned) { I.command=*c;++I.unchanged;return 2; }
         auto* a=ptr(I.life.actor);actorIdentity(I,a,ptr(I.life.node),true);
+#ifdef PSE_FEATURE_P4
+        if(moved) if(const auto* why=target(I,body(*c),true)) { if(++I.refused%60==1) emit("update_refused","\"slot\":%u,\"reason\":\"%s\",\"sequence\":%u,\"target\":[%.9g,%.9g,%.9g]",I.slot,why,c->sequence,p[0],p[1],p[2]);return 3; }
+#else
         if(moved) if(const auto* why=target(I,p,true)) { if(++I.refused%60==1) emit("update_refused","\"slot\":%u,\"reason\":\"%s\",\"sequence\":%u,\"target\":[%.9g,%.9g,%.9g]",I.slot,why,c->sequence,p[0],p[1],p[2]);return 3; }
+#endif
         const auto before=local();const bool teleport=moved && (I.relocate || bounded::teleport(I.expected,p));
 #ifdef PSE_FEATURE_P4
         if(moved && I.plannedSector!=I.expectedSector) {
@@ -499,14 +554,16 @@ std::int32_t update(std::uint64_t h,const ProxyCommand* c) {
                 require(list(from,ptr(I.life.node)).found==0 && list(to,ptr(I.life.node)).found==1,"P4_LINK_AFTER");
                 emit("p4_portal_crossed","\"slot\":%u,\"from\":%d,\"to\":%d,\"native_lerp_preserved\":%s",I.slot,from,to,teleport?"false":"true");
             }
-#endif
-            if(I.relocate) {
-                // Cache refresh with the engine's own floor/ceiling functions for the new sector (what a ticking actor would do).
-                const float fl=height(profile::floor_height,p,I.expectedSector),ce=height(profile::ceiling_height,p,I.expectedSector);
-                require(std::isfinite(fl) && std::isfinite(ce) && fl<ce,"RELOCATE_HEIGHTS");
+            if(I.relocate || I.refreshHeights) {
+                // Cache refresh with the engine's own floor/ceiling functions for the new sector/slope (what kexSlaveActor::Spawn stores).
+                // Do not require fl < ce: closed door sectors and pinched slopes can have fl == ce or inverted float slop.
+                const float fl=height(profile::floor_height,I.plannedBody,I.expectedSector),ce=height(profile::ceiling_height,I.plannedBody,I.expectedSector);
+                require(std::isfinite(fl) && std::isfinite(ce),"RELOCATE_HEIGHTS");
                 store<float>(a,0x11c,fl);store<float>(a,0x120,ce);
-                emit("p4_relocated","\"slot\":%u,\"sector\":%d,\"floor\":%.9g,\"ceiling\":%.9g,\"target\":[%.9g,%.9g,%.9g]",I.slot,I.expectedSector,fl,ce,p[0],p[1],p[2]);
+                if(I.relocate) emit("p4_relocated","\"slot\":%u,\"sector\":%d,\"floor\":%.9g,\"ceiling\":%.9g,\"target\":[%.9g,%.9g,%.9g]",I.slot,I.expectedSector,fl,ce,p[0],p[1],p[2]);
             }
+            I.expectedBody=I.plannedBody;
+#endif
             I.expected=p;if(teleport) reset(a+0x50);++I.revision;
         }
         if(turned) { store<float>(a,0x38,yaw);I.expectedYaw=yaw;reset(a+0x78);++I.revision; }
@@ -532,7 +589,11 @@ std::int32_t remove(std::uint64_t h) {
     auto& I=*pI;
     if(I.life.phase!=Phase::Live || I.life.removeAttempted) return 2;
     try {
-        scope();auto* a=ptr(I.life.actor);auto* n=ptr(I.life.node);actorIdentity(I,a,n,true);
+        scope();auto* a=ptr(I.life.actor);auto* n=ptr(I.life.node);
+        // Core ownership safety only: if a proxy drifted (sector, transform, bounds) and is being removed to rebuild it,
+        // strict actorIdentity() would throw here and leak the native Actor into Phase::Blocked instead of removing it.
+        require(a && a!=g.local.actor && n && n!=g.local.node,"REMOVE_IDENTITY");
+        require(read<Byte*>(a)==g.base+0x528608 && read<Byte*>(a,0x10)==n && read<Byte*>(n,0x28)==a && read<Byte>(n,0x24)==1 && !read<Byte>(a,0x40),"REMOVE_IDENTITY");
         requireShared(prefix(profile::remove),"REMOVE_PREFIX");const auto before=local();
 #ifdef PSE_FEATURE_P4
         I.buffer.clear();
@@ -564,7 +625,7 @@ void water(Instance& I) {
 }
 // One instance's per-simulation-step work. Instance faults are caught by the caller and stop only that instance.
 void stepInstance(Instance& I,bool step) {
-    if(step && I.life.phase==Phase::Live) {
+    if(step && I.life.phase==Phase::Live && !I.controllerStopped) {
 #ifdef PSE_FEATURE_P8
         animate(I);
 #endif
@@ -572,7 +633,6 @@ void stepInstance(Instance& I,bool step) {
         actorIdentity(I,ptr(I.life.actor),ptr(I.life.node),true);++I.liveSteps;
         if(I.liveSteps==120) snapshot(I,"AFTER_SPAWN");
         if(I.liveSteps%1800==0) snapshot(I,"LIVE");
-        if(I.liveSteps>=36000) I.removeRequest=true;
         if(I.liveSteps<=3 || I.liveSteps%60==0) emit("native_proxy_stable","\"slot\":%u,\"handle\":%llu,\"simulation_steps\":%u,\"actor_ticks\":%u,\"applied\":%llu,\"unchanged\":%llu,\"refused\":%llu,\"foreign_calls\":0",I.slot,I.handle,I.liveSteps,I.actorTicks,I.applied,I.unchanged,I.refused);
     } else if(I.life.phase==Phase::Pending && g.steps-I.removeStep>120) block(I,"RETIREMENT_DEADLINE");
     else if(step && I.life.phase==Phase::Retired) {
@@ -586,7 +646,7 @@ void tickLeave(std::uint64_t,std::uint32_t) {
     try {
         if(!thread() || !g.inTick || g.stopping || !g.baseline || !g.p1ThisTick || !stable()) { g.inTick=false;return; }
 #ifdef PSE_FEATURE_P4
-        for(auto& I:g.inst) if(I.life.phase==Phase::Live) {
+        for(auto& I:g.inst) if(I.life.phase==Phase::Live && !I.controllerStopped) {
             ProxyCommand c;const auto evaluated=nowNs();if(I.buffer.evaluate(evaluated,c)) {
                 const auto result=apply(I,I.handle,&c);
                 if(g.ticks%60==0) emit("p4_playout","\"slot\":%u,\"evaluated_ns\":%llu,\"cursor_tick\":%.9g,\"backlog_ticks\":%.9g,\"reanchors\":%u,\"discontinuities\":%u,\"sequence\":%u,\"result\":%d",I.slot,evaluated,I.buffer.cursorTick(),I.buffer.backlogTicks(),I.buffer.reanchors(),I.buffer.discontinuities(),c.sequence,result);
@@ -596,7 +656,15 @@ void tickLeave(std::uint64_t,std::uint32_t) {
         checkLocal(local());const auto s=stamp();step=!g.hasStamp || s!=g.lastStamp;g.hasStamp=true;g.lastStamp=s;
     } catch(const Error& e) { if(!soft(e)) blockAll(e.reason);g.inTick=false;return; }
     for(auto& I:g.inst) {
-        try { stepInstance(I,step); } catch(const Error& e) { fail(&I,e); }
+        try { stepInstance(I,step); } catch(const Error& e) {
+            if(!soft(e) && !e.shared && I.life.phase==Phase::Live && !I.life.removeAttempted) {
+                // Clean native remove + retirement + rebuild instead of block(), avoiding a leaked frozen Actor1007.
+                I.controllerStopped=true;I.removeRequest=true;
+                emit("native_proxy_controller_stopped","\"slot\":%u,\"reason\":\"%s\"",I.slot,e.reason);
+            } else {
+                fail(&I,e);
+            }
+        }
     }
     g.inTick=false;
 }
@@ -766,6 +834,12 @@ unsigned char* actorOf(unsigned slot) {
     const auto& I=g.inst[slot];
     return I.life.phase==Phase::Live && !I.faulted && I.life.actor ? ptr(I.life.actor) : nullptr;
 }
+bool isProxyActor(const void* candidate) {
+    if(!candidate || !g.installed || g.stopping || !thread()) return false;
+    const auto a=reinterpret_cast<std::uintptr_t>(candidate);
+    for(const auto& I:g.inst) if(I.life.actor==a && (I.life.phase==Phase::Live || I.life.phase==Phase::Pending || I.life.phase==Phase::Spawning)) return true;
+    return false;
+}
 const seam::SeamTable& table() { return Table; }
 void notePuppetTick(void* self) { guard(observePuppet,self); }
 void permitSpawn() { g.spawnPermit.store(1,std::memory_order_release); }
@@ -780,6 +854,7 @@ bool rearm() {
     unsigned previous[MaxSlots]{};for(unsigned s=0;s<MaxSlots;++s) previous[s]=static_cast<unsigned>(g.inst[s].life.phase);
     for(auto& I:g.inst) resetInstance(I);
     for(auto& n:blockedRearms) n=0;
+    localRespawned=false;
     g.stopping=g.inTick=g.inSweep=g.sharedFault=g.baseline=g.area=false;
     g.p1ThisTick=0;g.steps=0;
     g.hasStamp=g.hasP1Stamp=false;g.local={};g.sectors.clear();
@@ -797,9 +872,10 @@ bool rearm() {
 bool rearmSlot(unsigned slot) {
     if(!g.installed || !thread() || slot>=MaxSlots) return false;
     auto& I=g.inst[slot];
-    // A slot that faulted on its own (Blocked: every weak pointer of it is already null, no native call is owed) may start a fresh proxy:
-    // otherwise that player stayed invisible until the next level. Not after a shared fault, at most 8 times per slot and world.
-    const bool blockedSlot=I.life.phase==Phase::Blocked && !g.sharedFault && !I.life.actor && !I.life.node && blockedRearms[slot]<8;
+    // A slot that faulted on its own (Blocked: every weak pointer of it is already null, no native call is owed) may start a fresh proxy
+    // after a brief cooldown: otherwise that player stayed invisible until the next level. Not after a shared fault, at most 64 times per world.
+    const bool cooldownDone=g.ticks<I.faultTick || g.ticks-I.faultTick>=30;
+    const bool blockedSlot=I.life.phase==Phase::Blocked && !g.sharedFault && !I.life.actor && !I.life.node && blockedRearms[slot]<64 && cooldownDone;
     if(!(g.stopping || quiet(I) || blockedSlot)) return false;
     if(blockedSlot && !g.stopping && !quiet(I)) ++blockedRearms[slot];
     const auto phase=I.life.phase;
@@ -822,7 +898,11 @@ void stageAnimation(const pse::BridgePlayerSnapshot& s) {
     if(!thread() || !g.inTick || g.stopping || g.sharedFault || s.slotId>=MaxSlots) return;
     auto& I=g.inst[s.slotId];
     if(I.faulted || I.controllerStopped) return;
-    if(!I.art.accept(s)) block(I,"P8_INVALID_ANIMATION_SNAPSHOT");
+    // A new body/session incarnation resets animation history cleanly; stale/out-of-order snapshots are ignored rather than faulting the proxy.
+    if(I.art.valid() && !I.art.sameEntity(s.slotId,s.mapEpoch,s.connectionGeneration,s.entityId,s.entityGeneration)) I.art.reset();
+    if(!I.art.accept(s)) {
+        if(++I.refused%60==1) emit("p8_animation_ignored","\"slot\":%u,\"sequence\":%u,\"server_tick\":%u",I.slot,s.sequence,s.serverTick);
+    }
 }
 DWORD previewAnimation(unsigned slot,unsigned pose) {
     if(slot>8 || pose>3) return ERROR_INVALID_PARAMETER;

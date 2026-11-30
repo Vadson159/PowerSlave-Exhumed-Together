@@ -267,6 +267,8 @@ public:
     bool dirty() const noexcept { return m_dirty; }
     bool teardownBarrier() const noexcept { return m_teardownBarrier; }
     bool shutdownLatched() const noexcept { return m_shutdownLatched; }
+    bool disconnected() const noexcept { return m_disconnected; }
+    bool removeRequested() const noexcept { return m_removeRequested; }
     bool mapReady() const noexcept { return m_mapReady; }
     bool sessionBound() const noexcept { return m_sessionBound; }
     bool inSeamCall() const noexcept { return m_inSeamCall; }

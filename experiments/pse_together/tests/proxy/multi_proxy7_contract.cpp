@@ -189,5 +189,60 @@ int main() {
     // T15 per-tick work is bounded: at most one mutating call per machine per tick
     {   World w;w.routeAll(1,-7000);w.tick();const int before=fk.nativeCalls;w.routeAll(2,-6000);w.routeAll(3,-5900);w.routeAll(4,-5800);w.tick();
         check("T15 coalesced snapshots: exactly one native update per machine per tick (7 total)",fk.nativeCalls-before==7); }
+    // T16 recovery after UpdateOutcome::Stopped (clean retirement -> ABSENT with spawnCalls()>0 -> rebuild -> ACTIVE again)
+    {   World w;w.routeAll(1,-7000);w.tick();const auto oldH=w.r.proxy(4)->handle();
+        fk.inst[4].updateStops=true;
+        w.routeAll(2,-6900);w.tick(); // UpdateOutcome::Stopped -> REMOVE_PENDING
+        w.tick();w.tick();w.tick();   // remove -> RETIRING -> ABSENT
+        auto* p=w.r.proxy(4);
+        const bool retiredClean=p && p->state()==VisualProxyState::ABSENT && p->spawnCalls()==1 && !p->teardownBarrier() && !p->shutdownLatched() && w.r.slotQuiescent(4);
+        // Rebuild the slot (same sequence client.cpp/host.cpp use when ABSENT && spawnCalls()>0)
+        const bool reset=w.r.resetSlot(4);fk.rearmSlot(4);
+        Rejection rj{};const auto rr=w.r.route(snap(4,3,-6800),true,rj);w.tick();
+        auto* fresh=w.r.proxy(4);
+        check("T16 UpdateOutcome::Stopped retires cleanly to ABSENT and rebuilds into a fresh ACTIVE proxy without disturbing other slots",
+            retiredClean && reset && rr==RouteResult::Routed && fresh && fresh->state()==VisualProxyState::ACTIVE &&
+            fresh->handle()!=oldH && (fresh->handle()>>48)==5 && fk.inst[4].spawns==1 && w.st(1)==VisualProxyState::ACTIVE); }
+    // T17 recovery after AdapterRequestsRemove (requestRemove -> ABSENT -> rebuild -> ACTIVE again)
+    {   World w;w.routeAll(1,-7000);w.tick();const auto oldH=w.r.proxy(2)->handle();
+        w.r.proxy(2)->requestRemove();
+        w.tick();w.tick();w.tick(); // remove -> RETIRING -> ABSENT
+        auto* p=w.r.proxy(2);
+        const bool retired=p && p->state()==VisualProxyState::ABSENT && p->spawnCalls()==1 && !p->shutdownLatched() && w.r.slotQuiescent(2);
+        const bool reset=w.r.resetSlot(2);fk.rearmSlot(2);
+        Rejection rj{};const auto rr=w.r.route(snap(2,2,-6800),true,rj);w.tick();
+        auto* fresh=w.r.proxy(2);
+        check("T17 AdapterRequestsRemove retires cleanly to ABSENT and rebuilds into a fresh ACTIVE proxy",
+            retired && reset && rr==RouteResult::Routed && fresh && fresh->state()==VisualProxyState::ACTIVE && fresh->handle()!=oldH); }
+    // T18 explicit shutdown stays terminal (shutdownLatched() == true must block rebuild)
+    {   World w;w.routeAll(1,-7000);w.tick();
+        w.r.proxy(1)->requestShutdown();
+        w.tick();w.tick();w.tick();
+        auto* p=w.r.proxy(1);
+        check("T18 requestShutdown latches shutdownLatched() so explicit shutdown is never mistaken for a transient retirement",
+            p && p->state()==VisualProxyState::ABSENT && p->spawnCalls()==1 && p->shutdownLatched()); }
+    // T19 onDisconnect() during SPAWN_PENDING (spawnCalls()==0) latches disconnected() so rebuild recovers instead of leaving slot stuck ABSENT
+    {   World w;Rejection rj{};w.r.route(snap(3,1,-7000),true,rj);
+        auto* p=w.r.proxy(3);
+        const bool pending=p && p->state()==VisualProxyState::SPAWN_PENDING && p->spawnCalls()==0;
+        p->onDisconnect();
+        const bool stuckAbsent=p->state()==VisualProxyState::ABSENT && p->spawnCalls()==0 && p->disconnected() && !p->shutdownLatched();
+        const auto rejectedBefore=w.r.route(snap(3,2,-6900),true,rj);
+        const bool reset=w.r.resetSlot(3);fk.rearmSlot(3);
+        const auto routedAfter=w.r.route(snap(3,2,-6900),true,rj);w.tick();
+        auto* fresh=w.r.proxy(3);
+        check("T19 onDisconnect during SPAWN_PENDING exposes disconnected() for rebuild and respawns cleanly",
+            pending && stuckAbsent && rejectedBefore==RouteResult::ProxyRejected && reset && routedAfter==RouteResult::Routed &&
+            fresh && fresh->state()==VisualProxyState::ACTIVE && fk.inst[3].spawns==1); }
+    // T20 requestRemove() during SPAWN_PENDING (spawnCalls()==0) latches removeRequested() so rebuild recovers
+    {   World w;Rejection rj{};w.r.route(snap(6,1,-7000),true,rj);
+        auto* p=w.r.proxy(6);
+        p->requestRemove();
+        const bool latched=p->state()==VisualProxyState::ABSENT && p->spawnCalls()==0 && p->removeRequested() && !p->shutdownLatched();
+        const bool reset=w.r.resetSlot(6);fk.rearmSlot(6);
+        const auto routed=w.r.route(snap(6,2,-6900),true,rj);w.tick();
+        auto* fresh=w.r.proxy(6);
+        check("T20 requestRemove during SPAWN_PENDING exposes removeRequested() for rebuild and respawns cleanly",
+            latched && reset && routed==RouteResult::Routed && fresh && fresh->state()==VisualProxyState::ACTIVE && fk.inst[6].spawns==1); }
     std::printf("TOTAL %d FAILED %d\n",total,failures);return failures?1:0;
 }
